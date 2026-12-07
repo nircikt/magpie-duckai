@@ -1,0 +1,76 @@
+// 订阅登录：JWT 解码、权益识别、token 过期判断。
+import { paidIdsFor } from "./models.mjs"
+
+export function decodeJwtPayload(token) {
+  const parts = String(token ?? "").trim().split(".")
+  if (parts.length < 2) return null
+  try {
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/")
+    const json = Buffer.from(base64, "base64").toString("utf8")
+    const payload = JSON.parse(json)
+    return payload && typeof payload === "object" ? payload : null
+  } catch {
+    return null
+  }
+}
+
+const TIER_ORDER = { plus: 1, pro: 2 }
+
+export function subscriptionMeta(token) {
+  const payload = decodeJwtPayload(token)
+  if (!payload) return null
+  const entitlements = Array.isArray(payload.entitlements)
+    ? payload.entitlements
+        .filter((entry) => entry && String(entry.product ?? "").toLowerCase() === "duck.ai")
+        .map((entry) => String(entry.name ?? "").toLowerCase())
+        .filter((name) => name === "plus" || name === "pro")
+    : []
+  const email = typeof payload.email === "string" ? payload.email : ""
+  const exp = Number(payload.exp) || 0
+  const best = entitlements.sort((a, b) => (TIER_ORDER[b] ?? 0) - (TIER_ORDER[a] ?? 0))[0] ?? ""
+  return {
+    email,
+    exp,
+    expires: exp ? exp * 1000 : 0,
+    entitlements,
+    plan: best,
+    accountId: email || "duck-subscription",
+  }
+}
+
+export function subscriptionValid(meta, now = Date.now()) {
+  if (!meta) return false
+  if (meta.expires && meta.expires < now) return false
+  return meta.entitlements.length > 0
+}
+
+export function paidIdsOf(meta) {
+  return paidIdsFor(meta?.entitlements ?? [])
+}
+
+export function accountLabelOf(auth) {
+  if (!auth) return ""
+  const id = String(auth.accountId ?? "").trim()
+  if (id) return id
+  const meta = subscriptionMeta(String(auth.access ?? ""))
+  return meta?.email || "Duck.ai 订阅"
+}
+
+export function isAnonymous(auth) {
+  const access = String(auth?.access ?? "")
+  return !access || access === "anonymous"
+}
+
+export function statusOfAuth(auth) {
+  if (!auth) return { anonymous: true, plan: "", entitlements: [], paidIds: [], label: "" }
+  if (isAnonymous(auth)) return { anonymous: true, plan: "", entitlements: [], paidIds: [], label: String(auth.accountId ?? "") }
+  const meta = subscriptionMeta(String(auth.access))
+  return {
+    anonymous: false,
+    plan: meta?.plan ?? "",
+    entitlements: meta?.entitlements ?? [],
+    paidIds: paidIdsOf(meta),
+    label: meta?.email ?? String(auth.accountId ?? ""),
+    expires: meta?.expires ?? 0,
+  }
+}
