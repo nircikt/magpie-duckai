@@ -12,7 +12,8 @@
     "LICENSES/",
     "README.md",
     "CHANGELOG.md",
-    "LICENSE"
+    "LICENSE",
+    "registry-entry.json"
   ],
   "keywords": [
     "magpie",

@@ -1,0 +1,35 @@
+name: publish
+
+# 推送到 npm 后，`magpie plugin add magpie-duckai`（不带 github:）即可安装。
+# 需要仓库 Secret：NPM_TOKEN（npmjs.com → Access Tokens → Automation）。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Check version is not published yet
+        id: check
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if npm view "magpie-duckai@$VERSION" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish
+        if: steps.check.outputs.exists == 'false'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
