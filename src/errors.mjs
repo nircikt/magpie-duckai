@@ -189,7 +189,11 @@ export function classifyUpstream(status, text, { model = "" } = {}) {
     return { status: 400, code: CODES.invalidRequest, message: `上游拒绝回答这段内容：${detail}` }
   }
   if (type === "ERR_BAD_REQUEST") {
-    return { status: 400, code: CODES.invalidRequest, message: `上游认为请求不合法：${detail}` }
+    return {
+      status: 400,
+      code: CODES.invalidRequest,
+      message: `上游认为请求不合法：${detail}。若同一模型重试仍如此，多为出口 IP 被风控（伴随 418 ERR_BN_LIMIT）或消息形状不合规：换一条代理线路后重试。`,
+    }
   }
   if (BROKEN_TYPES.has(type)) {
     return {

@@ -207,7 +207,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
     }
 
     try {
-      const { content, reasoning } = await collectFrames(
+      const collected = await collectFrames(
         (async function* () {
           if (!reader) return
           const decoder = new TextDecoder()
@@ -225,14 +225,21 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
           }
         })(),
       )
+      if (collected.empty) {
+        return errorResponse(
+          502,
+          CODES.upstreamError,
+          "上游返回了空回答：常见于出口 IP 被风控（418/ERR_BN_LIMIT）或当日额度用尽。换一条代理线路，或稍后重试。",
+        )
+      }
       return new Response(
         JSON.stringify(
           completionOf({
             id: `chatcmpl-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
             model: modelLabel,
             created: Math.floor(Date.now() / 1000),
-            content,
-            reasoning,
+            content: collected.content,
+            reasoning: collected.reasoning,
             promptChars: characters,
           }),
         ),

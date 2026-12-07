@@ -5,7 +5,7 @@ import { ApiError, CODES, errorFrame, errorFromFrame } from "./errors.mjs"
 const CONTROL_MARKER =
   /\[(?:PING|DONE|LIMIT_CONVERSATION(?::[^\]]*)?|CHAT_TITLE(?::[^\]]*)?|FIXED_COST_WINDOW_USAGE(?::[^\]]*)?|SUMMARY_REFRESH_HINT(?::[^\]]*)?)\]/g
 
-const EMPTY_ANSWER = "（Duck.ai 上游这一轮没有返回文本）"
+const EMPTY_ANSWER = "（Duck.ai 上游这次没有返回文本：可能是出口被风控或额度已用尽，换个代理线路或稍后重试）"
 
 export function stripMarkers(text) {
   return String(text ?? "").replace(CONTROL_MARKER, "").trim()
@@ -332,8 +332,8 @@ export async function collectFrames(source) {
     }
     if (read.terminal) break
   }
-  const content = chunks.join("") || EMPTY_ANSWER
-  return { content, reasoning: reasoning.trim() }
+  const content = chunks.join("")
+  return { content, reasoning: reasoning.trim(), empty: content.length === 0 }
 }
 
 export async function collectImages(source) {

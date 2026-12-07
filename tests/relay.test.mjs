@@ -57,9 +57,10 @@ test("图像帧优先取最终结果", async () => {
   assert.equal(result.images[0].base64, "FF")
 })
 
-test("没有文本时给出占位说明", async () => {
+test("没有文本时标记为空回答", async () => {
   const result = await collectFrames(source(["data: [DONE]\n\n"]))
-  assert.match(result.content, /没有返回文本/)
+  assert.equal(result.content, "")
+  assert.equal(result.empty, true)
 })
 
 test("readFrame 区分角色", () => {
