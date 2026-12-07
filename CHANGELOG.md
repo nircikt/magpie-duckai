@@ -1,3 +1,8 @@
+# 1.0.2
+
+- 修复多轮对话 400（ERR_BAD_REQUEST）：上游 chat 端点只接受 user 消息，历史里带 assistant role 会被拒；现在把整段历史压平成一条 user 文本（用「用户：/助手：」保留角色边界）。
+- 400 ERR_BAD_REQUEST 时自动降级重试一次（去掉 reasoningEffort 与联网开关）。
+
 # 1.0.1
 
 - 仓库更名为 magpie-duckai，安装地址改为 `github:nircikt/magpie-duckai`。
