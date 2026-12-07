@@ -1,3 +1,8 @@
+# 1.0.1
+
+- 仓库更名为 magpie-duckai，安装地址改为 `github:nircikt/magpie-duckai`。
+- 插件选项支持指定 python 解释器与代理；自动探测 Windows 常见 Python 安装目录。
+
 # 1.0.0
 
 - 匿名免登录通道：6 个免费模型（GPT-6 Luna、GPT-5.4 mini、Claude Haiku 5.5、Mistral Small 4、gpt-oss 120B、Gemma 4 31B）。

@@ -1,4 +1,4 @@
-# magpie-duckai-plus
+# magpie-duckai
 
 把 [Duck.ai](https://duck.ai)（DuckDuckGo AI Chat）接进 magpie 的供应商插件。
 
@@ -37,7 +37,7 @@ pip install curl_cffi
 ## 安装
 
 ```bash
-magpie plugin add github:nircikt/magpie-duckai-plus
+magpie plugin add github:nircikt/magpie-duckai
 ```
 
 然后在供应商列表里选 Duck.ai：
