@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { buildHistory, clipText, foldSystem, mergeAdjacent, textOfContent } from "../src/history.mjs"
+import { buildHistory, clipText, flattenToUser, foldSystem, mergeAdjacent, textOfContent } from "../src/history.mjs"
 
 test("system 折进第一条 user", () => {
   const parts = foldSystem([
@@ -69,6 +69,38 @@ test("clipText 保留头尾", () => {
   const clipped = clipText(long, 60)
   assert.ok(clipped.length <= 60)
   assert.match(clipped, /中间省略/)
+})
+
+test("多轮历史压平成一条 user，保留角色边界", () => {
+  const { history } = buildHistory([
+    { role: "user", content: "你好" },
+    { role: "assistant", content: "你好，请说" },
+    { role: "user", content: "只回复OK" },
+  ])
+  assert.equal(history.length, 1)
+  assert.equal(history[0].role, "user")
+  const text = history[0].content[0].text
+  assert.match(text, /用户：你好/)
+  assert.match(text, /助手：你好，请说/)
+  assert.match(text, /用户：只回复OK/)
+})
+
+test("单条 user 保持原样，不加标记", () => {
+  const { history } = buildHistory([{ role: "user", content: "你好" }])
+  assert.equal(history[0].content[0].text, "你好")
+})
+
+test("只有 assistant 的历史压平成助手上下文", () => {
+  const { history } = buildHistory([
+    { role: "assistant", content: "先前的回答" },
+  ])
+  assert.equal(history.length, 1)
+  assert.equal(history[0].role, "user")
+  assert.match(history[0].content[0].text, /助手：先前的回答/)
+})
+
+test("flattenToUser 处理空输入", () => {
+  assert.deepEqual(flattenToUser([]).history, [])
 })
 
 test("超预算时丢最早的轮次", () => {

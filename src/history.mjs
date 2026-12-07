@@ -129,10 +129,31 @@ export function trimParts(parts, { budget = CONTEXT_BUDGET_CHARS, maxMessage = M
   return kept
 }
 
+// duck.ai 的 chat 端点只接受 user 消息：请求里出现 assistant role 会被判 ERR_BAD_REQUEST。
+// 因此把整段历史压平成一条 user 文本，用「用户：/助手：」保留角色边界。
+export function flattenToUser(parts) {
+  const list = Array.isArray(parts) ? parts.filter((p) => String(p?.text ?? "").trim()) : []
+  if (list.length === 0) return { history: [] }
+
+  if (list.length === 1 && (list[0].role ?? "user") !== "assistant") {
+    const text = String(list[0].text).trim()
+    return { history: [{ role: "user", content: [{ type: "text", text }] }] }
+  }
+
+  const blocks = list.map((part) =>
+    part.role === "assistant" ? `助手：${String(part.text).trim()}` : `用户：${String(part.text).trim()}`,
+  )
+  return { history: [{ role: "user", content: [{ type: "text", text: blocks.join("\n\n") }] }] }
+}
+
 export function buildHistory(messages, options = {}) {
   const parts = trimParts(mergeAdjacent(foldSystem(toParts(messages))), options)
-  const history = parts.map((p) => ({ role: p.role, content: [{ type: "text", text: p.text }] }))
-  const characters = parts.reduce((sum, p) => sum + p.text.length, 0)
+  const flattened = flattenToUser(parts)
+  const history = flattened.history
+  const characters = history.reduce(
+    (sum, message) => sum + message.content.reduce((inner, part) => inner + part.text.length, 0),
+    0,
+  )
   return { history, characters }
 }
 

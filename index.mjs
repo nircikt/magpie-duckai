@@ -129,7 +129,9 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
     }
 
     const { history, characters } = buildHistory(body?.messages)
-    if (history.length === 0) return errorResponse(400, CODES.invalidRequest, "messages 里没有可发送的内容")
+    if (history.length === 0) {
+      return errorResponse(400, CODES.invalidRequest, "messages 里没有可发送的内容（全是空文本）")
+    }
 
     const webSearch =
       body?.web_search === true ||

@@ -112,14 +112,17 @@ export async function openChatStream({
   const body = buildChatBody({ history, model, reasoningEffort, webSearch, image })
 
   let lastFailure = null
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const lease = await manager.acquire({ reason: `chat:${model}` })
+    // 第 3 次尝试是降级形态：去掉 reasoningEffort 与联网开关，只发最朴素的对话体。
+    const attemptBody =
+      attempt < 2 ? body : buildChatBody({ history, model, reasoningEffort: "", webSearch: false, image: false })
     let response
     try {
       response = await sendChat({
         chatBase,
         headers: buildChatHeaders({ authorization, userAgent, challengeHeader: lease.header }),
-        body,
+        body: attemptBody,
         timeoutMs,
       })
       lease.commit(response.headers)
@@ -146,9 +149,15 @@ export async function openChatStream({
     const mapped = classifyUpstream(response.status, text, { model })
     if (response.status === 429) await manager.invalidate("chat:429").catch(() => {})
 
-    const retryable = response.status === 418 && parseUpstreamBody(text).type === "ERR_CHALLENGE"
-    if (retryable && attempt === 0) {
+    const upstreamType = parseUpstreamBody(text).type
+    const retryChallenge = response.status === 418 && upstreamType === "ERR_CHALLENGE" && attempt === 0
+    const retryBadRequest = response.status === 400 && upstreamType === "ERR_BAD_REQUEST" && attempt === 1
+    if (retryChallenge) {
       await manager.invalidate("chat:418").catch(() => {})
+      lastFailure = mapped
+      continue
+    }
+    if (retryBadRequest) {
       lastFailure = mapped
       continue
     }
