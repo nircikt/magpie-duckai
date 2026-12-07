@@ -26,7 +26,13 @@
 pip install curl_cffi
 ```
 
-插件会自动探测 `py -3` / `python` / `python3`；也可以设置 `DUCKAI_PYTHON` 指向具体解释器。没有可用解释器时，对话请求会返回明确错误提示，其余功能不受影响。
+插件会自动探测 `py -3` / `python` / `python3` 和 Windows 常见安装目录；也可以在插件选项里指定：
+
+```json
+{ "python": "C:\\Python312\\python.exe", "proxy": "http://127.0.0.1:7897" }
+```
+
+`proxy` 留空时按环境变量 `HTTPS_PROXY` / `HTTP_PROXY` 走。没有可用解释器时，对话请求会返回明确错误提示，其余功能不受影响。
 
 ## 安装
 

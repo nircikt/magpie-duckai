@@ -13,8 +13,24 @@ const CANDIDATES =
     : [["python3"], ["python"]]
 
 function candidates() {
+  const list = []
   const configured = String(process.env.DUCKAI_PYTHON ?? "").trim()
-  return configured ? [[configured], ...CANDIDATES] : CANDIDATES
+  if (configured) list.push([configured])
+  list.push(...CANDIDATES)
+  if (process.platform === "win32") {
+    // 常见的 Windows 安装位置：免去用户手动写路径。
+    const localPrograms = path.join(process.env.LOCALAPPDATA ?? "", "Programs", "Python")
+    for (const root of [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], "C:\\"]) {
+      if (!root) continue
+      for (const version of ["313", "312", "311", "310", "39"]) {
+        list.push([path.join(root, `Python${version}`, "python.exe")])
+      }
+    }
+    for (const version of ["313", "312", "311", "310", "39"]) {
+      list.push([path.join(localPrograms, `Python${version}`, "python.exe")])
+    }
+  }
+  return list
 }
 
 function proxyFromEnv() {
