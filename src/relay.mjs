@@ -1,6 +1,6 @@
 // duck.ai SSE → OpenAI chat.completion(.chunk)；顺带解析图像帧。
 import { randomUUID } from "node:crypto"
-import { ApiError, CODES, errorFrame, errorFromFrame } from "./errors.mjs"
+import { ApiError, CODES, envelopeOf, errorFrame, errorFromFrame, unwrapEnvelope } from "./errors.mjs"
 
 const CONTROL_MARKER =
   /\[(?:PING|DONE|LIMIT_CONVERSATION(?::[^\]]*)?|CHAT_TITLE(?::[^\]]*)?|FIXED_COST_WINDOW_USAGE(?::[^\]]*)?|SUMMARY_REFRESH_HINT(?::[^\]]*)?)\]/g
@@ -15,8 +15,12 @@ export function stripMarkers(text) {
 // 控制标记只从帧尾剥：duck.ai 把标记接在内容之后（"你好[PING]"）或整帧就是标记（"[DONE]"）。
 // 早先对整帧无锚剥离 + 任意位置判 [DONE] 终止，会把模型合法讲解协议的正文
 // （"结束标记写作 [DONE]"）丢字甚至提前截断整条流。
+// \s* 必须写在重复组**里面**：早先写成 (?:\[...\])+\s*$，标记之间只要有任何空白
+// （"你好[PING] [DONE]"、多行 data 拼出的 "[PING]\n[DONE]"）连续段就断开，正则退化成只匹配
+// 最后一个标记 → 前面的控制标记原样进正文（实测流式 chunk 里出现字面 "[PING]\n"），
+// 且 "[DONE]" 不在帧最尾时既不剥也不终止（实测 "你好[DONE]\n[PING]" 拿不到 terminal）。
 const TAIL_MARKERS =
-  /(?:\[(?:PING|DONE|LIMIT_CONVERSATION(?::[^\]]*)?|CHAT_TITLE(?::[^\]]*)?|FIXED_COST_WINDOW_USAGE(?::[^\]]*)?|SUMMARY_REFRESH_HINT(?::[^\]]*)?)\])+\s*$/
+  /(?:\[(?:PING|DONE|LIMIT_CONVERSATION(?::[^\]]*)?|CHAT_TITLE(?::[^\]]*)?|FIXED_COST_WINDOW_USAGE(?::[^\]]*)?|SUMMARY_REFRESH_HINT(?::[^\]]*)?)\]\s*)+$/
 
 function tailMarkerRun(text) {
   const match = String(text ?? "").match(TAIL_MARKERS)
@@ -75,11 +79,47 @@ export async function* frames(source) {
   if (dataLines.length) yield takeEvent()
 }
 
-// 应用层空闲看门狗：只认真实数据帧续期，[PING]/控制标记 keepalive 不续期。
+// 应用层空闲看门狗：只认真实数据帧续期，[PING]/控制标记 keepalive 不续期（C7）。
 // 上游首字节后长时间只有 keepalive 或完全无真实帧 → 504，而不是挂到总时长上限。
-const KEEPALIVE_FRAME = /^\s*\[(?:PING|DONE|LIMIT_CONVERSATION|CHAT_TITLE|FIXED_COST_WINDOW_USAGE|SUMMARY_REFRESH_HINT)\]/
-export async function* withIdleWatchdog(source, { idleMs = 120_000, onCancel } = {}) {
+// 必须与 TAIL_MARKERS 同源：带参数的标记（[CHAT_TITLE:标题]、[FIXED_COST_WINDOW_USAGE:0.42]、
+// [LIMIT_CONVERSATION:reached]、[SUMMARY_REFRESH_HINT:1]）早先匹配不上这条正则（名字后面跟的是
+// ":" 而不是 "]"），于是被当成真实数据帧续期 —— 上游只发这类标记而无正文时永不 504，
+// maxConcurrency=1 下整个 provider 被一条挂死请求堵死。同时整帧锚定（^…$）：
+// 早先只锚 ^，模型讲 SSE 协议时以字面 "[DONE] …" 开头的真帧反被当成 keepalive 而不续期。
+const KEEPALIVE_FRAME =
+  /^\s*\[(?:PING|DONE|LIMIT_CONVERSATION|CHAT_TITLE|FIXED_COST_WINDOW_USAGE|SUMMARY_REFRESH_HINT)(?::[^\]]*)?\]\s*$/
+// 取消 vs 超时的统一判据（与 src/upstream.mjs 的 cancelError 同一语义）：
+// AbortSignal.timeout 触发时 reason.name === "TimeoutError" → 504 upstream_timeout；
+// 调用方主动 abort 才是 499。skill §4：499 是用户取消，别当失败；反之超时不能被记成取消，
+// 否则网关不重试、账本记 canceled（BUG #165 里 status:499 ms:119950 的分类错误就在这）。
+export function cancelErrorOf(signal) {
+  const reason = signal?.reason
+  if (reason?.name === "TimeoutError") {
+    return new ApiError(`等待上游超时：${String(reason?.message ?? "").slice(0, 160)}`, {
+      status: 504,
+      code: CODES.upstreamTimeout,
+    })
+  }
+  return new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
+}
+
+// 循环体抛出时会绕过写在 for await **之后**的 signal 判定：用户取消与源抛错是并发竞态
+// （传输层 kill(new Error("worker killed")) 与宿主 abort 同时发生），实测取消被报成
+// 502 internal_error（源冒 AbortError 时被报成 504）。真正的上游错误不能被取消掩盖，
+// 所以只把「非终局错误」改判成取消。
+function rethrowWithCancel(error, signal) {
+  if (!signal?.aborted) return error
+  const keep = error instanceof ApiError && [401, 403, 429, 504].includes(error.status)
+  return keep ? error : cancelErrorOf(signal)
+}
+
+export async function* withIdleWatchdog(source, { idleMs = 120_000, onCancel, signal } = {}) {
   const iterator = source[Symbol.asyncIterator]()
+  // idleMs 夹进 [1ms, 2^31-1]：超过 2^31-1 时 setTimeout 溢出成 1ms（Node 打
+  // TimeoutOverflowWarning: "does not fit into a 32-bit signed integer"），
+  // 叠加下面的截止期计算就是立即误杀。下界只挡 0/负数/NaN（那些回落成默认 120s），
+  // 不能设成 1s：离线回归要用 idleMs=30 这种小窗口才测得动看门狗。
+  const windowMs = Math.min(Math.max(Number(idleMs) || 120_000, 1), 2 ** 31 - 1)
   let timer
   let wake
   // 只有真实数据帧把 lastRealAt 推后（keepalive 不续期，C7）；
@@ -89,20 +129,46 @@ export async function* withIdleWatchdog(source, { idleMs = 120_000, onCancel } =
   try {
     for (;;) {
       const now = Date.now()
-      // 背压期间观察不到上游，那段停顿不计入空闲窗口。
-      const base = Math.max(lastRealAt, now - idleMs)
+      // 背压期间观察不到上游，那段停顿不计入空闲窗口；但 base 不能夹成 now - windowMs：
+      // 那样 delay = base + windowMs - now 恒等于 0，setTimeout(0) 是宏任务，源只要多一次
+      // 真实 await 就输 → 实测「背压 150ms + 帧需 8ms」误抛 504（已收 1/3 帧，剩余回答全丢），
+      // 而「帧立即可得」的对照组安然无恙 —— 现有测试只覆盖了后者，把这个 bug 钉成了已修。
+      // 一轮之内若真等了 >= windowMs 就已经抛了，能走到下一轮说明这段间隔只可能发生在
+      // yield 悬挂期（消费方背压），因此整段归因给消费方并重置基准，delay 恢复为完整窗口。
+      if (now - lastRealAt >= windowMs) lastRealAt = now
+      const base = lastRealAt
       let expired = false
+      let aborted = false
+      // 看门狗自己也要观察 signal：早先取消只能靠 onCancel 让源自己落定，源若不理会取消
+      // 就要白等满一整窗（实测用户 40ms 取消 + 源不落定 → 1201ms 后才报 504，且分类错）。
+      const onAbort = () => {
+        aborted = true
+        wake?.()
+      }
+      if (signal && !signal.aborted) signal.addEventListener("abort", onAbort, { once: true })
       const result = await new Promise((resolve, reject) => {
         wake = () => resolve(null)
         timer = setTimeout(() => {
           expired = true
           wake?.()
-        }, base + idleMs - now)
+        }, base + windowMs - now)
         timer.unref?.()
+        if (signal?.aborted) onAbort()
         iterator.next().then(resolve, reject)
       })
+      if (signal && !signal.aborted) signal.removeEventListener("abort", onAbort)
       clearTimeout(timer)
       timer = undefined
+      if (aborted) {
+        if (typeof onCancel === "function") {
+          try {
+            onCancel()
+          } catch {
+            /* ignore */
+          }
+        }
+        throw cancelErrorOf(signal)
+      }
       if (expired) {
         // 超时后底层可能正卡在 await source.next()：必须显式取消上游，
         // 否则 iterator.return() 被排队永不执行，reader/连接要等传输层 60s 或 signal 180s 才释放。
@@ -183,18 +249,50 @@ function textOf(body) {
   return ""
 }
 
+// 这一帧解出来的对象有没有「可用内容」：正文 / 思考 / 错误 / 图像任一即可。
+// 用来在多个 JSON 修复候选之间择优。现有测试的多行 data 夹具把切断点放在**键名**里
+// （"me + ssage"），那不是现实形态（JSON 编码器不会在键名里产生裸换行），却把「删掉换行」
+// 钉成了契约；现实形态是正文里带真实换行（{"message":"line1\nline2"}），删换行会丢字符
+// （实测 content 变成 "line1line2"，SSE 语义应是 line1\nline2）。改成「择有可用内容者」
+// 之后两种形态同时成立：键名切断的夹具仍能解出正文，真实换行不再被删。
+function usableOf(body) {
+  if (!body) return ""
+  const action = typeof body.action === "string" ? body.action : ""
+  const type = typeof body.type === "string" ? body.type : ""
+  if (action === "error" || type === "error" || type.startsWith("ERR_")) return "error"
+  const role = typeof body.role === "string" ? body.role : ""
+  if (role === "generated-image" || role === "partial-image" || role === "ui-component") return "image"
+  const thought =
+    typeof body.reasoning === "string"
+      ? body.reasoning
+      : typeof body.reasoning_content === "string"
+        ? body.reasoning_content
+        : ""
+  return textOf(body) || thought
+}
+
 function parseJson(raw) {
-  const text = String(raw ?? "").trim()
-  if (!text.startsWith("{")) return null
-  for (const candidate of [text, text.replace(/\s*\n\s*/g, "")]) {
+  // 流首 BOM 会挡住 "{" 判定（实测 <BOM>data: {...} 整串被当正文泄漏），先剥掉。
+  const text = String(raw ?? "").trim().replace(/^\uFEFF/, "")
+  // 数组信封也要接：上游在 SSE 帧里同样会回 [{action:"error",status:429,...}]，
+  // 早先 `if (!text.startsWith("{")) return null` 让数组直接出局、解出数组也丢弃，
+  // 于是 429 错误帧被当正文回 200（skill A1「错误吞成 200 正文」的头号灾难）；
+  // 而同一个形状在 HTTP body 层（errors.mjs）第四轮就已经会解包了 —— 两层必须同源。
+  if (!text.startsWith("{") && !text.startsWith("[")) return null
+  const escaped = text.replace(/\r/g, "\\r").replace(/\n/g, "\\n")
+  const stripped = text.replace(/\s*\n\s*/g, "")
+  let fallback = null
+  for (const candidate of [text, escaped, stripped]) {
     try {
-      const value = JSON.parse(candidate)
-      if (value && typeof value === "object" && !Array.isArray(value)) return value
+      const value = unwrapEnvelope(JSON.parse(candidate))
+      if (!value) continue
+      if (usableOf(value)) return value
+      fallback ??= value
     } catch {
       /* try next */
     }
   }
-  return null
+  return fallback
 }
 
 export function readFrame(raw) {
@@ -204,15 +302,42 @@ export function readFrame(raw) {
   const body = parseJson(text)
   if (!body) {
     const { content, markers } = splitTailMarkers(text)
+    // [LIMIT_CONVERSATION:...] = 上游自报「这轮被限额截断」。早先它被静默剥掉、零信号：
+    // 不终止、不报错、finish_reason 恒 "stop" → 截断的回答被当完整回答交付。
+    const limitReached = markers.includes("LIMIT_CONVERSATION")
     if (markers.includes("[DONE]")) {
-      return content.trim() ? { kind: "text", text: content, terminal: true } : { kind: "terminal" }
+      return content.trim()
+        ? { kind: "text", text: content, terminal: true, limitReached }
+        : { kind: "terminal", limitReached }
     }
-    if (!content.trim()) return { kind: "ignored" }
-    return { kind: "text", text: content }
+    if (!content.trim()) return limitReached ? { kind: "ignored", limitReached } : { kind: "ignored" }
+    return { kind: "text", text: content, limitReached }
   }
   const action = typeof body.action === "string" ? body.action : ""
-  const type = typeof body.type === "string" ? body.type : ""
-  if (action === "error" || type.startsWith("ERR_")) return { kind: "error", payload: body }
+  // 嵌套 {error:{...}} / {data:{...}} 必须向内看（与 errors.mjs 的 envelopeOf 同源）。早先只认
+  // 顶层 action==="error" 或 type.startsWith("ERR_")，实测：
+  //   {error:{type:"ERR_USER_LIMIT",status:429}} → kind:"ignored"（429 分类彻底丢失 → 退化成
+  //     502 通用空回答 → 网关按文案分类失败 → failRate 指数重试 again=1000/2000/4000 挂死 30–50s）
+  //   {type:"error",message:"boom"} / {status:429,message:"limit"} → kind:"text"（错误文案当正文 200）
+  const env = envelopeOf(body)
+  const nested = env !== body
+  const type = typeof body.type === "string" ? body.type : typeof env.type === "string" ? env.type : ""
+  const envStatus = Number(body.status) || Number(env.status) || 0
+  const envMessage = typeof env.message === "string" ? env.message : ""
+  const isError =
+    action === "error" ||
+    type === "error" ||
+    type.startsWith("ERR_") ||
+    (envStatus >= 400 && (envMessage || type)) ||
+    // {error:{message:"..."}} 这种「只有内层文案」的形状：只认 error 键下的内层，
+    // 不能一律认 data 键（生图 ui-component 的 data 里带 message 是正常进度帧）。
+    (nested && envMessage && body.error && typeof body.error === "object")
+  if (isError) {
+    // payload 要把内层的 type/message/status 提到顶层：errorFromFrame 走
+    // parseUpstreamBody → apiErrorFromUpstream(Number(body.status) || 502, raw)，
+    // 字段在顶层才分类得对（否则 429 会退化成 502 通用错误）。
+    return { kind: "error", payload: nested ? { ...body, ...env } : body }
+  }
   const role = typeof body.role === "string" ? body.role : ""
   if (role === "generated-image" || role === "partial-image" || role === "ui-component") {
     return { kind: "image", payload: body }
@@ -227,9 +352,10 @@ export function readFrame(raw) {
     // JSON 正文里的字面标记是模型输出（讲 SSE 协议、贴用户代码），只剥帧尾标记，
     // 绝不无锚全剥：早先 stripMarkers(textOf(body)) 会把 "[PING]/[CHAT_TITLE]" 字样吃掉。
     const { content, markers } = splitTailMarkers(textOf(body))
-    if (!content.trim() && markers.includes("[DONE]")) return { kind: "terminal" }
-    if (content) return { kind: "text", text: content, reasoning }
-    if (reasoning) return { kind: "reasoning", reasoning }
+    const limitReached = markers.includes("LIMIT_CONVERSATION")
+    if (!content.trim() && markers.includes("[DONE]")) return { kind: "terminal", limitReached }
+    if (content) return { kind: "text", text: content, reasoning, limitReached }
+    if (reasoning) return { kind: "reasoning", reasoning, limitReached }
   }
   return { kind: "ignored" }
 }
@@ -322,7 +448,7 @@ export function sseResponse(stream) {
   })
 }
 
-export function completionOf({ id, model, created, content, reasoning, promptChars }) {
+export function completionOf({ id, model, created, content, reasoning, promptChars, finishReason = "stop" }) {
   const message = { role: "assistant", content }
   if (reasoning) message.reasoning_content = reasoning
   return {
@@ -330,12 +456,12 @@ export function completionOf({ id, model, created, content, reasoning, promptCha
     object: "chat.completion",
     created,
     model,
-    choices: [{ index: 0, message, finish_reason: "stop" }],
+    choices: [{ index: 0, message, finish_reason: finishReason }],
     usage: estimateUsage(promptChars, content.length + (reasoning?.length ?? 0)),
   }
 }
 
-export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = false, onCancel, signal }) {
+export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = true, onCancel, signal, idleMs }) {
   const id = `chatcmpl-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`
   const created = Math.floor(Date.now() / 1000)
   const encoder = new TextEncoder()
@@ -344,6 +470,7 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
   let completionChars = 0
   let sawText = false
   let closed = false
+  let limitReached = false
 
   return new ReadableStream({
     async start(controller) {
@@ -361,7 +488,10 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
         push(chunkOf({ id, model, created, delta: { role: "assistant", content: "" } }))
       }
       const sendReasoning = (text) => {
-        if (!text || closed) return
+        // 与非流式路径同一判据（collectFrames 用 reasoning.trim() 判空）：全空白的思考轨
+        // 不算有内容。早先这里只判 !text，于是同一份上游产出流式回 200 +
+        // reasoning_content:"   \n "、非流式回 502 空回答 —— 两条路径结论相反。
+        if (!text || !text.trim() || closed) return
         sendRole()
         sentReasoning = true
         completionChars += text.length
@@ -376,30 +506,42 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
       }
 
       try {
-        for await (const frame of withIdleWatchdog(frames(source), { onCancel })) {
-          if (closed) return
-          const read = readFrame(frame)
-          if (read.kind === "error") throw errorFromFrame(read.payload)
-          if (read.kind === "reasoning") sendReasoning(read.reasoning)
-          if (read.kind === "text") {
-            if (read.reasoning) sendReasoning(read.reasoning)
-            sendText(read.text)
+        // 循环体抛出时必须先判取消：宿主 abort 与源抛错是并发竞态（传输层
+        // kill(new Error("worker killed")) 与取消同时发生），早先 signal 判定写在 for await
+        // **之后**，循环体一抛就绕过它 → 用户取消被报成 502 internal_error「worker killed」
+        // （源冒 AbortError 时被报成 504）。skill §4：499 是用户取消，别当失败。
+        try {
+          for await (const frame of withIdleWatchdog(frames(source), { onCancel, signal, ...(idleMs ? { idleMs } : {}) })) {
+            if (closed) return
+            const read = readFrame(frame)
+            if (read.kind === "error") throw errorFromFrame(read.payload)
+            if (read.limitReached) limitReached = true
+            if (read.kind === "reasoning") sendReasoning(read.reasoning)
+            if (read.kind === "text") {
+              if (read.reasoning) sendReasoning(read.reasoning)
+              sendText(read.text)
+            }
+            if (read.terminal) break
           }
-          if (read.terminal) break
+        } catch (error) {
+          throw rethrowWithCancel(error, signal)
         }
         if (closed) return
-        if (signal?.aborted) {
-          const reason = signal.reason
-          throw new ApiError(
-            reason && !/AbortError/i.test(String(reason?.name ?? "")) ? String(reason?.message ?? "等待上游超时") : "请求已被取消",
-            { status: reason?.name === "TimeoutError" ? 504 : 499, code: reason?.name === "TimeoutError" ? CODES.upstreamTimeout : CODES.invalidRequest },
-          )
-        }
+        if (signal?.aborted) throw cancelErrorOf(signal)
         if (!sawText && !sentReasoning) {
           throw new ApiError(EMPTY_ANSWER, { status: 502, code: CODES.upstreamError })
         }
         sendRole()
-        push(chunkOf({ id, model, created, delta: {}, finishReason: "stop" }))
+        // finish_reason 不再写死 "stop"：上游自报 [LIMIT_CONVERSATION:...] 说明这轮被限额截断，
+        // 报 "stop" 等于把截断的回答当完整回答交付（早先该标记被静默剥掉、零信号）。
+        push(chunkOf({ id, model, created, delta: {}, finishReason: limitReached ? "length" : "stop" }))
+        // includeUsage 默认开。duck.ai 不说 OpenAI SSE，chat.completion.chunk 全是插件合成的，
+        // usage 帧出不出 100% 由插件决定（插件是生产者，不是透传者）。早先默认 false 且 index.mjs
+        // 只在客户端显式要求时才置真 → magpie 网关（agent 的主路径）从不带 include_usage，
+        // 所有流式请求的 token 记账恒为 0：实测 conc3 里 3 条流式全 in=0/out=0，同批 5 条非流式
+        // 全 in=126/out=15；同一条 prompt 只加 stream_options.include_usage → 尾帧立刻出现
+        // {"choices":[],"usage":{...}}。skill §4 把「补 include_usage」列为插件改写流式 body 的义务。
+        // 显式传 false 的严格客户端仍然拿不到 usage 帧（符合 OpenAI 语义）。
         if (includeUsage) {
           push(
             chunkOf({
@@ -447,28 +589,36 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
 export async function collectFrames(source, { signal, onCancel, idleMs } = {}) {
   const chunks = []
   let reasoning = ""
-  for await (const frame of withIdleWatchdog(frames(source), { onCancel, ...(idleMs ? { idleMs } : {}) })) {
-    const read = readFrame(frame)
-    if (read.kind === "error") throw errorFromFrame(read.payload)
-    if (read.kind === "reasoning") reasoning += read.reasoning
-    if (read.kind === "text") {
-      if (read.reasoning) reasoning += read.reasoning
-      chunks.push(read.text)
+  let limitReached = false
+  try {
+    for await (const frame of withIdleWatchdog(frames(source), { onCancel, signal, ...(idleMs ? { idleMs } : {}) })) {
+      const read = readFrame(frame)
+      if (read.kind === "error") throw errorFromFrame(read.payload)
+      if (read.limitReached) limitReached = true
+      if (read.kind === "reasoning") reasoning += read.reasoning
+      if (read.kind === "text") {
+        if (read.reasoning) reasoning += read.reasoning
+        chunks.push(read.text)
+      }
+      if (read.terminal) break
     }
-    if (read.terminal) break
+  } catch (error) {
+    // 循环体抛出时先判取消（宿主 abort 与源抛错是并发竞态），但真上游错误不被取消掩盖。
+    throw rethrowWithCancel(error, signal)
   }
-  if (signal?.aborted) {
-    const reason = signal.reason
-    throw new ApiError(
-      reason?.name === "TimeoutError" ? `等待上游超时：${reason?.message ?? ""}` : "请求已被取消",
-      { status: reason?.name === "TimeoutError" ? 504 : 499, code: reason?.name === "TimeoutError" ? CODES.upstreamTimeout : CODES.invalidRequest },
-    )
-  }
+  if (signal?.aborted) throw cancelErrorOf(signal)
   const content = chunks.join("")
   const thought = reasoning.trim()
   // 思考模型只输出 reasoning、无正文时不算空回答：否则非流式回 502、
   // 流式回 200 + reasoning_content，同一份上游产出两条路径结论相反。
-  return { content, reasoning: thought, empty: content.length === 0 && thought.length === 0 }
+  return {
+    content,
+    reasoning: thought,
+    empty: content.length === 0 && thought.length === 0,
+    // 上游自报 [LIMIT_CONVERSATION:...] → 这轮被限额截断，finish_reason 报 "length"
+    // （早先该标记被静默剥掉、finish_reason 恒 "stop"，截断的回答被当完整回答交付）。
+    finishReason: limitReached ? "length" : "stop",
+  }
 }
 
 export async function collectImages(source, { signal, onCancel, idleMs } = {}) {
@@ -476,32 +626,32 @@ export async function collectImages(source, { signal, onCancel, idleMs } = {}) {
   const order = []
   let failure = ""
   let text = ""
-  for await (const frame of withIdleWatchdog(frames(source), { onCancel, ...(idleMs ? { idleMs } : {}) })) {
-    const image = readImageFrame(frame)
-    if (image) {
-      if (image.kind === "error") {
-        failure = failure || image.error
+  try {
+    for await (const frame of withIdleWatchdog(frames(source), { onCancel, signal, ...(idleMs ? { idleMs } : {}) })) {
+      const image = readImageFrame(frame)
+      if (image) {
+        if (image.kind === "error") {
+          failure = failure || image.error
+          continue
+        }
+        // partial-image 是生成中的半成品，不能当成功结果返回；只收 final。
+        if (image.kind !== "final") continue
+        const key = image.id || "__single__"
+        if (!byId.has(key)) order.push(key)
+        byId.set(key, image)
         continue
       }
-      // partial-image 是生成中的半成品，不能当成功结果返回；只收 final。
-      if (image.kind !== "final") continue
-      const key = image.id || "__single__"
-      if (!byId.has(key)) order.push(key)
-      byId.set(key, image)
-      continue
+      const read = readFrame(frame)
+      if (read.kind === "error") throw errorFromFrame(read.payload)
+      if (read.kind === "text") text += read.text
+      if (read.terminal) break
     }
-    const read = readFrame(frame)
-    if (read.kind === "error") throw errorFromFrame(read.payload)
-    if (read.kind === "text") text += read.text
-    if (read.terminal) break
+  } catch (error) {
+    // 生图路径同样要先判取消：kill(new Error("worker killed")) 与宿主 abort 是并发竞态，
+    // 早先 signal 判定写在 for await 之后，循环体一抛就绕过 → 取消被报成 502。
+    throw rethrowWithCancel(error, signal)
   }
-  if (signal?.aborted) {
-    const reason = signal.reason
-    throw new ApiError(
-      reason?.name === "TimeoutError" ? `等待上游超时：${reason?.message ?? ""}` : "请求已被取消",
-      { status: reason?.name === "TimeoutError" ? 504 : 499, code: reason?.name === "TimeoutError" ? CODES.upstreamTimeout : CODES.invalidRequest },
-    )
-  }
+  if (signal?.aborted) throw cancelErrorOf(signal)
   if (failure && byId.size === 0) {
     throw new ApiError(`上游图像生成失败：${failure}`, { status: 502, code: CODES.upstreamError })
   }

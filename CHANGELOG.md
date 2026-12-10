@@ -1,3 +1,60 @@
+# 1.1.5
+
+第六轮全面自检修复（**162 单测全绿** + `npm run check` 5/5）。本轮聚焦三类：**控制帧误判导致的回答丢失**、**错误帧分类丢失导致的 200 假成功**、**取消/超时/截断的错误归类**。全部离线可复现，新增 `tests/audit-round6.test.mjs` 10 条回归。
+
+## relay：看门狗与帧分类
+
+- **带值控制标记不再续期空闲看门狗（C7）**：`KEEPALIVE_FRAME` 早先只认无值形态，`[CHAT_TITLE:x]` / `[FIXED_COST_WINDOW_USAGE:0.42]` / `[LIMIT_CONVERSATION:reached]` / `[SUMMARY_REFRESH_HINT:x]` 都被当成真实数据帧 → 上游只发标题/计费标记也能把 120s 空闲窗无限续下去，卡死的流永不超时。同时整帧锚定（`^…$`），模型正文里出现字面 `[DONE]` 不再被误判成 keepalive。
+- **`TAIL_MARKERS` 把 `\s*` 移进重复组**：修前 `"你好[PING] [DONE]"` 只剥掉最后一个标记（正文残留字面 `[PING]`），`"你好[DONE]\n[PING]"` 拿不到 `terminal`（流不终止，客户端一直等）。
+- **空闲看门狗基准重置**：`base = Math.max(lastRealAt, now - idleMs)` 让 `delay` 恒为 0，`setTimeout(0)` 是宏任务、源只要多一次真实 await 就输 → 实测「消费方背压 150ms + 帧需 8ms + idleMs 60」收完第 1 帧就误抛 504、剩余回答全丢；而「帧立即可得」的对照组安然无恙，旧测试因此把这个 bug 钉成了已修。改成一轮内真等满窗口才抛，跨轮的长停顿整段归因给消费方。
+- **`idleMs` 夹进 [1ms, 2^31-1]**：超过 2^31-1 时 `setTimeout` 溢出成 1ms（Node `TimeoutOverflowWarning`）→ 立即误杀。
+- **看门狗自己观察 `signal`**：修前取消只能靠 `onCancel` 让源自己落定，源不理会取消就要白等满一整窗（实测 40ms 取消 → 1201ms 后才报错，且分类错）。
+
+## relay：错误帧不再泄漏成 200 正文
+
+- `parseJson` 接受数组信封、剥流首 BOM，并按「有无可用内容」在三个修复候选（原文 / 转义换行 / 删换行）之间择优。修前 `[{action:"error",status:429,…}]` 直接出局被当正文回 200；`{"message":"line1\nline2"}` 的真实换行被删成 `line1line2`（旧测试的多行夹具把切断点放在**键名**里，那不是现实形态，却把「删换行」钉成了契约）。
+- `readFrame` 向内看嵌套信封（与 `errors.mjs` 的 `envelopeOf` 同源）：`{error:{type:"ERR_USER_LIMIT",status:429}}` / `{data:{type:"ERR_RATE_LIMIT",…}}` 修前判成 `ignored`（429 分类彻底丢失 → 退化成 502 通用空回答 → 网关按文案分类失败 → failRate 指数重试 again=1000/2000/4000 挂死 30–50s）；`{type:"error",message:"boom"}` / `{status:429,message:"limit"}` 更糟：错误文案被当正文 200 返回。`{error:{message:"…"}}` 这种只有内层文案的形状也认，但生图 `ui-component` 的 `data.message` 进度帧不误判。
+- 错误 payload 把内层 `type/message/status` 提到顶层，`errorFromFrame` 才分类得对。
+
+## 取消 / 超时 / 截断的正确归类
+
+- 三处消费端（`streamToOpenAI` / `collectFrames` / `collectImages`）统一 `rethrowWithCancel`：循环体抛出时先判取消（宿主 abort 与传输层 `kill(new Error("worker killed"))` 是并发竞态，修前 `signal` 判定写在 `for await` **之后**，一抛就绕过 → 用户取消被报成 502 internal_error）。真上游错误（401/403/429/504）不被取消掩盖。
+- `cancelErrorOf(signal)`：`AbortSignal.timeout` → 504 `upstream_timeout`，主动 abort → 499。传输层 catch 里早先一律 `Object.assign(new Error("请求已被取消"), { name: "AbortError" })` → `asApiError` 看到 AbortError 就归成 504「等待上游超时」，用户点停止被记成上游超时。
+- `[LIMIT_CONVERSATION:…]` 上报截断：`collectFrames` 返回 `finishReason:"length"`，`completionOf` 与流式尾帧不再写死 `"stop"`（修前该标记被静默剥掉、零信号，截断的回答被当完整回答交付）。
+- 全空白思考轨不再算「有内容」：修前同一份上游产出流式回 200 + `reasoning_content:"   \n "`、非流式回 502，两条路径结论相反。
+
+## 流式 usage 尾帧默认开
+
+- `streamToOpenAI` 的 `includeUsage` 默认改 `true`，`index.mjs` 判据改成 `!== false`。duck.ai 不说 OpenAI SSE，chunk 全是插件合成的，usage 帧出不出 100% 由插件决定；修前要求客户端显式声明，而 magpie 网关从不带 `stream_options` → 所有流式请求 token 记账恒为 0（实测 conc3：3 条流式全 `in=0/out=0`，同批 5 条非流式全 `in=126/out=15`；同一条 prompt 只加 `include_usage` → 尾帧立刻出现 usage）。显式传 `false` 的严格客户端仍然收不到（符合 OpenAI 语义）。
+
+## errors：统一出口
+
+- 新增 `unwrapEnvelope`（数组 / 数组套数组 / 数组内 JSON 字符串 / BOM，`parseUpstreamBody` 改为复用它）、`retryAfterOf`、`errorResponseOf`，并导出 `envelopeOf`。
+- **429 带 `Retry-After`**：`rate-limited` / `upstream` → 60s，`exhausted` → 到下一个 UTC 午夜的秒数。修前全仓 0 处写这个响应头（只有 `challenge.mjs` 在**读**上游的）。
+- **`x-magpie-sign-in` 不再只有一处**：修前四处 catch 各自调三参 `errorResponse`，只有 `relayChat` 握手那一处带 signIn 头 → 同一个「登录已失效」在正文聚合 / 生图 / loader 兜底三个阶段都标不上账号。
+- `asApiError` 透传普通对象上的 `signIn`（修前 `{status:403,signIn:"expired"}` 穿过这层就变空串，而它是保住 signIn 的最后关口）。
+
+## index.mjs
+
+- `/images/generations` 校验 `model`：修前 `readImageRequest` 解出 model 却从来不用（硬写 `IMAGE_TURN_MODEL`），任意 model 都照单全收（实测 `no-such-model`、`duckai/gpt-6-luna` 都接受），而 chat 端点对未知 model 回 404 —— 两个端点契约不一致。现在未知模型 404 `model_not_found`，省略 model 仍放行。
+- `config(cfg)` 不再返回值（契约是 void；修前 `return cfg.provider[PROVIDER]`，未来宿主若写成 `cfg = await config(cfg)` 会把整个 provider 对象当新配置），并改成逐字段 `??=`：宿主里存在老版本写的残缺条目时（例如只有 website），`name/api/models` 修前永远补不回来。
+- `cardActions` 判据 `!== false` → `=== true`（契约 §3.2，同机 `magpie-croli-plus` 同款判据 + 同款测试）。
+- `activeAuth(getAuth)` 吞掉 rejection：`getAuth` 会 reject 时修前直接冲出 `loader.fetch`（契约要求 fetch 必须返回 Response、永不抛），网关侧表现为连接被重置、无从分类。整个 `loader.fetch` 也包了兜底 try，任何意外异常都变成 502 JSON。
+- `AbortSignal.any` 特性守卫：老宿主没有它时修前 `TypeError: AbortSignal.any is not a function` 冲出 fetch；降级时优先保住调用方的取消信号。
+- `cachedStatus` 并发去重：额度卡片、签到面板、模型刷新可能同一瞬间都要 `/status`，修前各打一次上游（实测 3 个并发 → 3 次真实请求），白烧匿名额度还容易撞 429。
+- `dispose()` 清目录缓存与状态缓存（修前模块级 catalogue 带着旧时间戳活到下一个实例 → 误判「目录还新鲜」而不刷新）。
+
+## 传输层（curl_cffi worker）
+
+- `proc.on("exit")` 的 `this.dead = true` 加归属判定：重建进程后旧 proc 的 exit 事件仍会异步到达，修前会把健康的新 worker 标成死的（`this.proc` / `this.channel` 的清理早有归属判定，`dead` 这一行漏了）。
+- `meta.id` 与请求 `id` 不一致直接失败：`channelOf` 只有一个 wake 槽，串线比失败更糟。
+- `meta.error` 分类：修前 `throw new Error(...)` → 502 internal_error「插件内部错误」，把上游/网络问题（超时、代理拒绝、DNS）算成插件自己的 bug；现在超时 → 504 `upstream_timeout` + `retryHint:"upstream"`，其余 → 502 `upstream_error`。
+- `meta.error` 不再连坐杀 worker（`keepWorker`）：这类失败发生在 python 侧的「本次请求」上，进程与 curl_cffi 会话都健康；修前每撞一次 429 都要重付 worker 冷启（进程启动 + 会话重建），而限流是 duck.ai 的常态。
+
+## 回归 151 → 162
+
+新增 `tests/audit-round6.test.mjs` 10 条（带值控制标记不续期、背压不误杀、499/504 分流、7 种错误信封分类、真实换行不被删、`LIMIT_CONVERSATION` → `length`、尾标记连剥、usage 尾帧缺省即开、`Retry-After` 与 signIn 头、生图 model 404），并把 `tests/plugin.test.mjs` 里断言非契约返回值的 `config` 用例改成断言「返回 void + 逐字段补齐 + 幂等」（原用例的 `assert.equal(cfg.provider.duckai, provider)` 恒真，等于没测）。`npm test` 162/162。
+
 # 1.1.4
 
 第五轮全面自检：精读 index.mjs 与 src 全部模块（challenge/cffi-transport/relay/upstream/errors/usage/checkin/auth/models/history/state/images/context）+ bin/transport.py。修复 6 组确认 bug，集中在**错误分类与账号保护**；1.1.3 已硬化的并发/SSE/账本/挑战链未发现新功能缺陷。
@@ -8,7 +65,9 @@
 - **BUG（retryHint 丢失）**：`openChatStream` 终态 throw 只传 status/code/signIn，把 `classifyUpstream` 算好的 `retryHint` 丢掉 → index.mjs 拿到的永远空串，429 给不出 Retry-After。**修复**：终态与连续拒绝两处 throw 都带 `retryHint`。
 - **BUG（refresh 403 泛化正则误杀，skill 铁律 7 / A5）**：`refreshSubscriptionToken` 的 403 分支曾自写正则 `/refresh|token.*(expired|invalid)|sign in/i` 匹配 message，而非 JSON 响应 message 是整段 HTML——CF 拦截页 `<meta http-equiv="refresh">`、"please refresh the page"、ERR_RATE_LIMIT 的 "refresh later"、ERR_COUNTRY_NOT_SUPPORTED 的 "sign in" 全命中，6 种 body 全被误判 401+expired。**修复**：改用 `classifyUpstream(403, text)` 同源判据，仅 `mapped.signIn==="expired"` 才标失效；限流体给 429+kept（网关 fail-fast），其余 503+kept。
 - **BUG（签到账本写失败虚报，陷阱 #96）**：`state.mjs` 的 `claimToday` 早先忽略 `save()` 返回值、`checkin.mjs` 不看落盘结果——Windows rename 覆盖正被读取的目标会 EPERM（实测并发读者 0ms 节流失败率 44.7%），写失败仍报「已确认 / 连续 N 天」。另：陈旧锁抢占曾是「statSync 判龄→rmSync→wx」四步非原子（实测两进程 30/30 轮双双持锁），`releaseLock` 无条件删锁会删掉别人刚建的锁，`acquireLock` 400×5ms 同步阻塞宿主实测 2323/2360ms。**修复**：`save` 走 `replaceWithTmp`（rename 短重试→删+改名→原地覆写三级降级）；`claimToday` 写后读回复核（day+streak 双校验）、失败重试 8 次（2ms 退避）、仍失败返回 `persisted:false`；`checkinOf` 消费 `persisted===false` 报 `failed`（30 分钟后重试）绝不虚报；`stealStaleLock` 用 `renameSync` 原子抢占、`releaseLock` 凭 `LOCK_TOKEN` 只删自己的锁、`LOCK_ATTEMPTS` 400→20（~100ms）、去掉满核忙等兜底。
-- **回归 134 → 151**：新增 `tests/audit-round5.test.mjs` 13 条 + `tests/audit-round5-state.test.mjs` 4 条（refresh 钩子网络/超时/5xx/WAF 保留旧 token、401 与 403-authish 标 expired、成功合并顶层 key 不带 type:success、无 cookie 不打上游；cancelError 504/499 分流；refresh 403 CF-meta-refresh/ERR_RATE_LIMIT/ERR_COUNTRY 不误杀）。顺带修复 `tests/transport.test.mjs`、`src/upstream.mjs` 各一处注释乱码（U+FFFD）。`npm test` 151/151，`npm run check` 5/5。# 1.1.3
+- **回归 134 → 151**：新增 `tests/audit-round5.test.mjs` 13 条 + `tests/audit-round5-state.test.mjs` 4 条（refresh 钩子网络/超时/5xx/WAF 保留旧 token、401 与 403-authish 标 expired、成功合并顶层 key 不带 type:success、无 cookie 不打上游；cancelError 504/499 分流；refresh 403 CF-meta-refresh/ERR_RATE_LIMIT/ERR_COUNTRY 不误杀）。顺带修复 `tests/transport.test.mjs`、`src/upstream.mjs` 各一处注释乱码（U+FFFD）。`npm test` 151/151，`npm run check` 5/5。
+
+# 1.1.3
 
 四轮全面自检修复（**134 单测全绿** + check 5/5 + 真上游 3 条并发 chat 全 200 且正文精确匹配）。本轮 24 项确认 bug，重点是**并发**与**静默数据损坏**两类——单条请求永远是绿的，只有并行/异常退出/背压/畸形输入才暴露。
 

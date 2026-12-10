@@ -32,8 +32,19 @@ export const CATALOGUE_STALE_MS = 600_000
 // 因此总上下文预算按多条累加，不再压平成单条。
 export const MAX_MESSAGE_CHARS = 19_000
 export const CONTEXT_BUDGET_CHARS = 60_000
+// 消息条数上限：上游只实测过 13 条（CHANGELOG 1.1.3：30037 字符 / 13 条 → 200）。
+// mergeAdjacent 改成不合并之后条数只受字符预算约束，实测 30000 条短消息 → 7501 条 /
+// body 483KB（duck.ai 把每条消息各自当一轮，条数极可能触发 400/超时/上下文重建失败）。
+// 128 是保守上限：既挡住病态请求，又不影响真实 agent 会话（1200 条工具轮次实测 94KB，
+// 会先被字符预算裁到 ~300 条以内）。上游的确切条数上限未实测，故留常量便于调整。
+export const MAX_MESSAGES = 128
 export const OUTPUT_TOKENS = 4_096
-export const CHARS_PER_TOKEN = 3
+// 每 token 字符数：**实测值**，不是印象值。第四轮网关实测 19008 字符 → prompt_tokens=4750
+// （= 4.002 字符/token）；第五轮四个独立数据点全部对齐 ceil(chars/4)：59→15、314→79、
+// 255→64、19000→恰好 4750。而 src/relay.mjs 的 estimateUsage 一直用的就是 ÷4。
+// 早先这里是 3 —— 同一个插件对外广告 limit.context=20000、对内按 4 估算，虚高 5007 token
+// （≈20034 字符）：宿主按 20000 装填，插件在 60000 字符处静默丢最早轮次，agent 也不会提前压缩。
+export const CHARS_PER_TOKEN = 4
 // 通道有效上下文（总预算 / 每 token 字符数）；上游 /models 不报模型原生窗口，
 // 这里声明的是本通道实际能送进去的上限，避免填模型印象值导致 agent 提前压缩。
 export const CONTEXT_TOKENS = Math.floor(CONTEXT_BUDGET_CHARS / CHARS_PER_TOKEN)

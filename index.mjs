@@ -14,7 +14,7 @@ import {
   PROVIDER_WEBSITE,
   SDK,
 } from "./src/context.mjs"
-import { CODES, asApiError, errorResponse } from "./src/errors.mjs"
+import { CODES, asApiError, errorResponse, errorResponseOf } from "./src/errors.mjs"
 import {
   allModelIds,
   catalogueFallback,
@@ -23,6 +23,7 @@ import {
   definitionFor,
   FELL_BACK,
   modelTable,
+  resetCatalogue,
   staticTable,
 } from "./src/models.mjs"
 import { buildHistory, textOfContent } from "./src/history.mjs"
@@ -58,7 +59,14 @@ function statusOf(auth) {
 }
 
 function activeAuth(getAuth) {
-  return typeof getAuth === "function" ? getAuth() : Promise.resolve(undefined)
+  // getAuth 抛错不能让调用方炸：usage / checkin / loader.fetch 三处都 await 它，而 loader.fetch
+  // 的契约是「必须返回 Response，永不抛」。宿主把 getAuth 写成会 reject 的实现时，早先这里把
+  // rejection 原样透传 → fetch 抛出 → 网关侧表现为连接被重置、无从分类（skill A1 的反面）。
+  // 取不到账号时返回 undefined，交给下游 statusOfAuth(null) 走匿名路径。
+  if (typeof getAuth !== "function") return Promise.resolve(undefined)
+  return Promise.resolve()
+    .then(() => getAuth())
+    .catch(() => undefined)
 }
 
 export const DuckAiPlugin = async (input = {}, options = {}) => {
@@ -70,7 +78,11 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
 
   const fetchImpl = typeof options?.fetch === "function" ? options.fetch : fetch
   const chatBase = String(options?.chatBase || CHAT_BASE).replace(/\/+$/, "")
-  const cardActions = input?.magpie?.cardActions !== false
+  // 契约 §3.2：magpie?.cardActions === true 才声明 actions（同机 magpie-croli-plus 就是这个判据，
+  // 且带一条 "cardActions 为 true 时才给签到按钮" 的测试）。早先写 !== false：宿主没传这个字段时
+  // （实测 magpie={} 与 magpie={"cardActions":"yes"}）也会声明按钮 → 不支持卡片动作的宿主拿到
+  // 一份点了没反应的按钮。
+  const cardActions = input?.magpie?.cardActions === true
 
   let catalogueInFlight = null
 
@@ -115,6 +127,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
   const STATUS_TTL_OK_MS = 60_000
   const STATUS_TTL_FAIL_MS = 5_000
   const statusCache = new Map() // 账号维度 -> { at, status }
+  const statusInflight = new Map() // 账号维度 -> Promise（并发去重）
   const statusKeyOf = (auth) => `${accessOf(auth) || "anonymous"}|${auth?.uid ?? auth?.accountId ?? ""}`
 
   const cachedStatus = async (auth, info, signal) => {
@@ -124,18 +137,26 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
       const ttl = hit.status?.ok ? STATUS_TTL_OK_MS : STATUS_TTL_FAIL_MS
       if (Date.now() - hit.at < ttl) return hit.status
     }
-    const status = await readStatus({
-      authorization: info.anonymous ? undefined : accessOf(auth),
-      chatBase,
-      fetchImpl,
-      signal,
-    }).catch((error) => ({ ok: false, status: 503, message: String(error?.message ?? error) }))
-    statusCache.set(key, { at: Date.now(), status })
-    // 多账号 + 反复换代理时别把缓存撑大：只留最近 32 条。
-    if (statusCache.size > 32) {
-      for (const stale of [...statusCache.keys()].slice(0, statusCache.size - 32)) statusCache.delete(stale)
-    }
-    return status
+    // 并发去重：额度卡片、签到面板、模型刷新可能同一瞬间都要 /status，早先各自打一次上游
+    // （实测 3 个并发 cachedStatus → 3 次真实请求），白烧配额还容易把匿名额度撞成 429。
+    const pending = statusInflight.get(key)
+    if (pending) return pending
+    const task = (async () => {
+      const status = await readStatus({
+        authorization: info.anonymous ? undefined : accessOf(auth),
+        chatBase,
+        fetchImpl,
+        signal,
+      }).catch((error) => ({ ok: false, status: 503, message: String(error?.message ?? error) }))
+      statusCache.set(key, { at: Date.now(), status })
+      // 多账号 + 反复换代理时别把缓存撑大：只留最近 32 条。
+      if (statusCache.size > 32) {
+        for (const stale of [...statusCache.keys()].slice(0, statusCache.size - 32)) statusCache.delete(stale)
+      }
+      return status
+    })().finally(() => statusInflight.delete(key))
+    statusInflight.set(key, task)
+    return task
   }
 
   const actions = () => [
@@ -147,7 +168,11 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
   const relayChat = async ({ body, auth, signal }) => {
     const info = statusOf(auth)
     const wantsStream = body?.stream === true
-    const includeUsage = body?.stream_options?.include_usage === true
+    // include_usage 默认开：duck.ai 不说 OpenAI SSE，chunk 全是插件合成的，usage 帧出不出
+    // 由插件决定。早先要求客户端显式声明（=== true），而 magpie 网关从不带 stream_options →
+    // 所有流式请求的 token 记账恒为 0（实测 conc3 里 3 条流式全 in=0/out=0，同批 5 条非流式
+    // 全 in=126/out=15）。显式传 false 的严格客户端仍然不发（符合 OpenAI 语义）。
+    const includeUsage = body?.stream_options?.include_usage !== false
     const rawModel = body?.model
     const definition = definitionFor(rawModel, { paidIds: info.paidIds })
     if (!definition) {
@@ -194,10 +219,9 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         signal,
       })
     } catch (error) {
-      const mapped = asApiError(error)
-      return errorResponse(mapped.status || 503, mapped.code || CODES.upstreamUnavailable, mapped.message, {
-        ...(mapped.signIn ? { "x-magpie-sign-in": mapped.signIn } : {}),
-      })
+      // 统一走 errorResponseOf：signIn 头 + 429 的 Retry-After 都由它兜住（早先这里是全仓
+      // 唯一带 x-magpie-sign-in 的出口，另外三处 catch 都用三参形式把 signIn 丢了）。
+      return errorResponseOf(error, { status: 503, code: CODES.upstreamUnavailable })
     }
 
     if (signal?.aborted) {
@@ -293,13 +317,17 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
             content: collected.content,
             reasoning: collected.reasoning,
             promptChars: characters,
+            // 上游自报 [LIMIT_CONVERSATION:...] 时 collectFrames 给 "length"：这轮被限额截断，
+            // 报 "stop" 等于把截断的回答当完整回答交付（早先该标记被静默剥掉、恒 "stop"）。
+            finishReason: collected.finishReason,
           }),
         ),
         { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
       )
     } catch (error) {
-      const mapped = asApiError(error)
-      return errorResponse(mapped.status || 502, mapped.code || CODES.upstreamError, mapped.message)
+      // 正文聚合阶段的错误同样要带 signIn 头：早先这里用三参 errorResponse，
+      // 同一个「登录已失效」在握手阶段能标记账号、在正文阶段不能。
+      return errorResponseOf(error, { status: 502, code: CODES.upstreamError })
     }
   }
 
@@ -308,10 +336,21 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
     try {
       request = readImageRequest(body)
     } catch (error) {
-      const mapped = asApiError(error)
-      return errorResponse(mapped.status || 400, mapped.code || CODES.invalidRequest, mapped.message)
+      return errorResponseOf(error, { status: 400, code: CODES.invalidRequest })
     }
     const info = statusOf(auth)
+    // model 必须校验：早先 readImageRequest 把 model 解出来却从来不用（下面硬写
+    // IMAGE_TURN_MODEL），于是 /images/generations 对任意 model 都照单全收 —— 实测
+    // model:"no-such-model" → 接受、model:"duckai/gpt-6-luna" → 接受，而 chat 端点对未知
+    // model 回 404：两个端点契约不一致，客户端拼错模型名会静默拿到另一个模型的结果。
+    const wantedImageModel = String(request.model ?? "").trim()
+    if (wantedImageModel && wantedImageModel !== IMAGE_MODEL_ID) {
+      return errorResponse(
+        404,
+        CODES.modelNotFound,
+        `Duck.ai 不提供这个生图模型：${wantedImageModel}。可用：${IMAGE_MODEL_ID}（model 可省略）`,
+      )
+    }
     if (signal?.aborted) return errorResponse(499, CODES.invalidRequest, "请求已被取消")
     try {
       const upstream = await openChatStream({
@@ -374,24 +413,26 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
       )
     } catch (error) {
-      const mapped = asApiError(error)
-      return errorResponse(mapped.status || 502, mapped.code || CODES.upstreamError, mapped.message)
+      return errorResponseOf(error, { status: 502, code: CODES.upstreamError })
     }
   }
 
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
-      cfg.provider[PROVIDER] ??= {
-        name: PROVIDER_NAME,
-        npm: SDK,
-        api: chatBase,
-        models: staticTable(),
-        website: PROVIDER_WEBSITE,
-        searches: false,
-      }
-      cfg.provider[PROVIDER].website ??= PROVIDER_WEBSITE
-      return cfg.provider[PROVIDER]
+      // 逐字段 ??=：早先整对象 ??=，宿主里已存在一份「老版本插件写的残缺条目」时
+      // （例如只有 website），name/api/models 永远补不回来 → 卡片没名字、目录空。
+      // 逐字段既保持幂等（已有值不改写），又能补齐缺失项。
+      const entry = (cfg.provider[PROVIDER] ??= {})
+      entry.name ??= PROVIDER_NAME
+      entry.npm ??= SDK
+      entry.api ??= chatBase
+      entry.models ??= staticTable()
+      entry.website ??= PROVIDER_WEBSITE
+      entry.searches ??= false
+      // 契约里 config(cfg) 的返回值是 void（官方模板的 config 也没有 return）。早先这里
+      // return cfg.provider[PROVIDER]：当前宿主忽略返回值（实测 7 models 正常），但未来版本
+      // 若写成 cfg = await config(cfg)，整个 provider 对象就会被当成新配置。删掉零成本。
     },
 
     auth: {
@@ -539,61 +580,70 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
           apiKey: "",
           headers: {},
           async fetch(input, init) {
-            const auth = await activeAuth(getAuth)
-            const url = urlOf(input)
-            const method = String(init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase()
-            let pathname = url
+            // 契约：loader.fetch 必须返回 Response，永不抛。整个函数体包一层兜底，
+            // 任何一处意外异常都变成 502 JSON（早先只有 relay 调用被 try 包住，
+            // modelsFor / AbortSignal 这类前置步骤一抛就直接冲出 fetch）。
             try {
-              pathname = new URL(url).pathname
-            } catch {
-              /* keep raw */
-            }
+              const auth = await activeAuth(getAuth)
+              const url = urlOf(input)
+              const method = String(init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase()
+              let pathname = url
+              try {
+                pathname = new URL(url).pathname
+              } catch {
+                /* keep raw */
+              }
 
-            if (method === "GET" && /\/models\/?$/.test(pathname)) {
-              const table = modelsFor(auth)
-              return new Response(
-                JSON.stringify({
-                  object: "list",
-                  data: Object.values(table).map((model) => ({
-                    id: model.id,
-                    object: "model",
-                    created: 0,
-                    owned_by: PROVIDER,
-                    name: model.name,
-                  })),
-                }),
-                { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
-              )
-            }
+              if (method === "GET" && /\/models\/?$/.test(pathname)) {
+                const table = modelsFor(auth)
+                return new Response(
+                  JSON.stringify({
+                    object: "list",
+                    data: Object.values(table).map((model) => ({
+                      id: model.id,
+                      object: "model",
+                      created: 0,
+                      owned_by: PROVIDER,
+                      name: model.name,
+                    })),
+                  }),
+                  { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
+                )
+              }
 
-            const isChat = method === "POST" && /\/chat\/completions\/?$/.test(pathname)
-            const isImage = method === "POST" && /\/images\/generations\/?$/.test(pathname)
-            if (!isChat && !isImage) {
-              return errorResponse(
-                501,
-                CODES.notImplemented,
-                `本插件只实现 /chat/completions、/images/generations 与 /models；收到 ${method} ${pathname}`,
-              )
-            }
+              const isChat = method === "POST" && /\/chat\/completions\/?$/.test(pathname)
+              const isImage = method === "POST" && /\/images\/generations\/?$/.test(pathname)
+              if (!isChat && !isImage) {
+                return errorResponse(
+                  501,
+                  CODES.notImplemented,
+                  `本插件只实现 /chat/completions、/images/generations 与 /models；收到 ${method} ${pathname}`,
+                )
+              }
 
-            let body
-            try {
-              const raw = await bodyTextOf(input, init)
-              body = raw ? JSON.parse(raw) : {}
-            } catch {
-              return errorResponse(400, CODES.invalidRequest, "请求体不是合法 JSON")
-            }
+              let body
+              try {
+                const raw = await bodyTextOf(input, init)
+                body = raw ? JSON.parse(raw) : {}
+              } catch {
+                return errorResponse(400, CODES.invalidRequest, "请求体不是合法 JSON")
+              }
 
-            const signals = [AbortSignal.timeout(CHAT_TIMEOUT_MS)]
-            if (init?.signal) signals.push(init.signal)
-            if (input instanceof Request && input.signal) signals.push(input.signal)
-            const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0]
+              // AbortSignal.any 是 Node 20.3+ 的能力；老宿主上没有它，早先无条件调用会
+              // TypeError: AbortSignal.any is not a function → 冲出 fetch。降级时优先保住
+              // 调用方的取消信号（用户点停止必须立刻生效），插件自己的超时由 openChatStream
+              // 的 timeoutMs 兜住。
+              const timeoutSignal = AbortSignal.timeout(CHAT_TIMEOUT_MS)
+              const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
+              const signal = callerSignal
+                ? typeof AbortSignal.any === "function"
+                  ? AbortSignal.any([timeoutSignal, callerSignal])
+                  : callerSignal
+                : timeoutSignal
 
-            try {
               return isImage ? await relayImage({ body, auth, signal }) : await relayChat({ body, auth, signal })
             } catch (error) {
-              const mapped = asApiError(error)
-              return errorResponse(mapped.status || 502, mapped.code || CODES.internalError, mapped.message)
+              return errorResponseOf(error, { status: 502, code: CODES.internalError })
             }
           },
         }
@@ -616,8 +666,11 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
       closeTransport?.()
       const { disposeChallenge } = await import("./src/upstream.mjs").catch(() => ({}))
       await disposeChallenge?.()
+      // 目录缓存也要清：dispose 之后宿主可能重新构造插件（off/on、改配置），
+      // 早先模块级 catalogue 会带着旧时间戳活下来 → 新实例误判「目录还新鲜」而不刷新。
+      resetCatalogue?.()
+      statusCache.clear()
+      statusInflight.clear()
     },
   }
 }
-
-export default DuckAiPlugin

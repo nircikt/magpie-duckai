@@ -1,5 +1,5 @@
 // OpenAI messages → duck.ai 的 messages 形状（role + content parts）。
-import { CONTEXT_BUDGET_CHARS, MAX_MESSAGE_CHARS } from "./context.mjs"
+import { CONTEXT_BUDGET_CHARS, MAX_MESSAGE_CHARS, MAX_MESSAGES } from "./context.mjs"
 
 const IMAGE_NOTE = "[图片已省略：本通道不转发附件]"
 const FILE_NOTE = "[附件已省略：本通道不转发附件]"
@@ -129,21 +129,42 @@ export function clipText(text, max) {
   return headText + marker + tailText
 }
 
-export function trimParts(parts, { budget = CONTEXT_BUDGET_CHARS, maxMessage = MAX_MESSAGE_CHARS } = {}) {
-  const clipped = parts.map((p) => ({ ...p, text: clipText(p.text, maxMessage) }))
-  const total = clipped.reduce((sum, p) => sum + p.text.length, 0)
+export function trimParts(parts, { budget = CONTEXT_BUDGET_CHARS, maxMessage = MAX_MESSAGE_CHARS, maxMessages = MAX_MESSAGES } = {}) {
+  const list = (Array.isArray(parts) ? parts : []).map((p) => ({ ...p, text: clipText(p.text, maxMessage) }))
+  // 条数上限：上游把每条消息各自当一轮，实测只验过 13 条；30000 条短消息会产出 7501 条 /
+  // body 483KB（见 context.mjs 的 MAX_MESSAGES 注释）。保留最新的，丢弃最早的。
+  const clipped =
+    Number.isFinite(maxMessages) && maxMessages > 0 && list.length > maxMessages ? list.slice(list.length - maxMessages) : list
+  // 口径统一：每条按 text.length + 2 计（role/分隔开销），省略说明也计入预算。
+  // 早先初判不计 +2、累加时计 +2、说明本身不计 → 实测总量可比 budget 多 11~20 字符。
+  const costOf = (p) => p.text.length + 2
+  const total = clipped.reduce((sum, p) => sum + costOf(p), 0)
   if (total <= budget) return clipped
   const kept = []
   let used = 0
   for (let i = clipped.length - 1; i >= 0; i--) {
-    const cost = clipped[i].text.length + 2
+    const cost = costOf(clipped[i])
     if (used + cost > budget) break
     kept.unshift(clipped[i])
     used += cost
   }
+  // 保底：最新一条自己就装不下时也要截断保留，绝不返回空数组。早先循环第一条就 break →
+  // kept 为空（实测 trimParts([5000 字], budget:1000) → 0 条）；带 system 时整段对话被清空、
+  // 只剩 system，模型对着空问题作答；不带 system 时 index.mjs 回 400「messages 里没有可发送
+  // 的内容（全是空文本）」，文案与真因（预算不够）不符。budget 太小（<64）时不硬塞碎片。
+  if (kept.length === 0 && clipped.length > 0 && budget >= 64) {
+    const newest = clipped[clipped.length - 1]
+    kept.push({ ...newest, text: clipText(newest.text, Math.max(16, budget - 2)) })
+  }
   const omitted = clipped.length - kept.length
   if (omitted > 0 && kept.length > 0) {
     kept.unshift({ role: "user", text: `[早前的 ${omitted} 条消息因长度限制已省略]` })
+    // 说明本身也占预算：加进去若超出，就把最新一条再夹一次，保证总量 ≤ budget。
+    const over = kept.reduce((sum, p) => sum + costOf(p), 0) - budget
+    if (over > 0) {
+      const last = kept[kept.length - 1]
+      last.text = clipText(last.text, Math.max(16, last.text.length - over))
+    }
   }
   return kept
 }
@@ -163,11 +184,28 @@ export function toUpstream(parts) {
 
 export function buildHistory(messages, options = {}) {
   const raw = toParts(messages)
-  const instructions = raw.filter((p) => p.role === "system").map((p) => p.text).join("\n\n")
   const rest = raw.filter((p) => p.role !== "system")
-  const budget = Number.isFinite(options.budget) ? Math.max(0, options.budget - instructions.length) : options.budget
-  const trimmed = trimParts(mergeAdjacent(rest), { ...options, ...(budget === 0 ? { budget: 0 } : { budget }) })
-  const parts = foldSystem(instructions ? [{ role: "system", text: instructions }, ...trimmed] : trimmed)
+  // system 自己先按单条上限裁：它随后作为独立一条 user 发出去（上游实测接受多条独立 user）。
+  const instructions = clipText(
+    raw
+      .filter((p) => p.role === "system")
+      .map((p) => p.text)
+      .join("\n\n"),
+    MAX_MESSAGE_CHARS,
+  )
+  // 预留必须**无条件**生效。早先写成
+  //   Number.isFinite(options.budget) ? Math.max(0, options.budget - instructions.length) : options.budget
+  // 而唯一的生产调用点 index.mjs 是 buildHistory(messages)（不传 options）→ 走 else 分支，
+  // undefined 原样透传，trimParts 用默认 60000、从不减 instructions；foldSystem 又在 trimParts
+  // 之后才把 system 拼进第一条 user。实测 system=19000 时总字符 78992（超 60000 预算 32%，
+  // 撞上游 ERR_INPUT_LIMIT），且折叠后的那条被 clipText 按 head 55%/tail 45% 挖空中段 →
+  // system 40000 字符时中段规则消失、3×7000（宿主把 AGENTS.md+技能+记忆拼成多条的常见形态）时
+  // 尾段规则与首条 user 一起消失。
+  const totalBudget = Number.isFinite(options.budget) ? Math.max(0, options.budget) : CONTEXT_BUDGET_CHARS
+  const budget = Math.max(0, totalBudget - (instructions ? instructions.length + 2 : 0))
+  const trimmed = trimParts(mergeAdjacent(rest), { ...options, budget })
+  // system 单独成一条，不再折进第一条 user（折叠正是中段被挖空的原因）。
+  const parts = instructions ? [{ role: "user", text: instructions }, ...trimmed] : trimmed
   const history = toUpstream(parts)
   const characters = history.reduce(
     (sum, message) => sum + message.content.reduce((inner, part) => inner + part.text.length, 0),

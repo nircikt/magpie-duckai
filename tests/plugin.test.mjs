@@ -10,14 +10,26 @@ async function pluginOf() {
   return plugin
 }
 
-test("config 返回供应商配置", async () => {
+test("config 把供应商配置写进 cfg.provider（返回值是 void）", async () => {
   const plugin = await pluginOf()
   const cfg = {}
-  const provider = await plugin.config(cfg)
+  // 契约里 config(cfg) 的返回值是 void：宿主忽略它，真正生效的是对 cfg 的原地写入。
+  // 早先实现 return cfg.provider[PROVIDER]，这条测试断言的正是那个非契约返回值
+  // （assert.equal(cfg.provider.duckai, provider) 恒真，等于没测）；未来宿主若写成
+  // cfg = await config(cfg)，整个 provider 对象就会被当成新配置。
+  const returned = await plugin.config(cfg)
+  assert.equal(returned, undefined, "config 不应返回值")
+  const provider = cfg.provider.duckai
   assert.equal(provider.name, "Duck.ai")
   assert.equal(provider.website, "https://duck.ai")
-  assert.ok(provider.models["gpt-6-luna"])
-  assert.equal(cfg.provider.duckai, provider)
+  assert.equal(provider.api, "https://duck.ai", "api 是站点根，OpenAI 命名空间由 loader.baseURL 拼 /v1")
+  assert.ok(provider.models["gpt-6-luna"], "静态目录应含 gpt-6-luna")
+  // 幂等：重复 config 不能覆盖已存在的字段（??= 语义）
+  const again = { provider: { duckai: { website: "https://custom.example" } } }
+  await plugin.config(again)
+  await plugin.config(again)
+  assert.equal(again.provider.duckai.website, "https://custom.example", "已有的 website 不应被改写")
+  assert.equal(again.provider.duckai.name, "Duck.ai", "缺失字段应被补齐")
 })
 
 test("登录方式有匿名与订阅两条", async () => {

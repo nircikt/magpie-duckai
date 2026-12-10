@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
+import { CHARS_PER_TOKEN, CONTEXT_BUDGET_CHARS, CONTEXT_TOKENS, OUTPUT_TOKENS } from "../src/context.mjs"
 import {
   adoptCatalogue,
   allModelIds,
@@ -46,7 +47,16 @@ test("模型声明五模态布尔与能力（不静默失效）", () => {
   assert.deepEqual(model.modalities.input, ["text"])
   assert.ok(model.api.id === "gpt-6-luna")
   assert.ok(model.variants.low.reasoningEffort === "low")
-  assert.ok(model.limit.context >= 20000)
+  // limit.context 必须是「实测字符/token 比」推出的等值，而不是一个下界。早先写
+  // assert.ok(model.limit.context >= 20000)，把 CHARS_PER_TOKEN=3 这个印象值锁死了：
+  // 第四轮网关实测 19008 字符 → prompt_tokens=4750（4.002 字符/token），第五轮四个独立数据点
+  // 全部对齐 ceil(chars/4)（59→15、314→79、255→64、19000→4750），而 src/relay.mjs 的
+  // estimateUsage 一直用 ÷4。改成 4 之后正确的值（15000）会让旧断言变红 —— 假绿的方向反了。
+  assert.equal(CHARS_PER_TOKEN, 4, "字符/token 比是实测值，改动前请先复测网关 prompt_tokens")
+  assert.equal(model.limit.context, CONTEXT_TOKENS)
+  assert.equal(model.limit.context, Math.floor(CONTEXT_BUDGET_CHARS / CHARS_PER_TOKEN))
+  assert.equal(model.limit.context, 15000)
+  assert.equal(model.limit.output, OUTPUT_TOKENS)
 })
 
 test("订阅档位映射到付费模型", () => {
@@ -116,6 +126,39 @@ test("目录失败 30s 内不重试，30s 后 stale；仍标记兜底", () => {
   assert.equal(catalogueStale(1_000 + 29_999), false)
   assert.equal(catalogueStale(1_000 + 30_000), true)
   assert.equal(catalogueFallback(1_000 + 1), true)
+  resetCatalogue()
+})
+
+// 同一条退避规则在已有过期目录」分支也必须生效：早先 catalogueStale 里 `if (catalogue)`
+// 直接 return，catalogueFailureAt 从不被读 → 上游目录挂掉后每次 provider.models() 都重打
+// /models 并满 6.5s deadline（BUG #152-9 复发）。上面那条用例先 resetCatalogue()，只覆盖了
+// 「从未成功过」的分支，所以修前一直是绿的（假绿）。
+test("目录已过期时失败退避同样生效（回归：#152-9 在 stale 分支复发）", () => {
+  resetCatalogue()
+  const adopted = adoptCatalogue(
+    {
+      models: [
+        {
+          id: "backoff-1",
+          name: "B",
+          accessTier: ["free"],
+          supportedReasoningEffort: ["none"],
+          supportsImageUpload: false,
+          supportedTools: [],
+        },
+      ],
+    },
+    { now: 1_000 },
+  )
+  assert.equal(adopted, true)
+  assert.equal(catalogueStale(1_000), false, "目录新鲜时不该 stale")
+  const expired = 1_000 + 600_001
+  assert.equal(catalogueStale(expired), true, "目录过期后应刷新")
+  markCatalogueFailure(expired)
+  assert.equal(catalogueStale(expired + 1), false, "刷新失败后 30s 内不得重试（修前这里恒 true）")
+  assert.equal(catalogueStale(expired + 29_999), false)
+  assert.equal(catalogueStale(expired + 30_000), true, "30s 后才允许再试")
+  assert.equal(catalogueFallback(expired + 1), true, "退避期间用静态兜底")
   resetCatalogue()
 })
 

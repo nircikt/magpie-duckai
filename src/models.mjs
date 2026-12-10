@@ -124,9 +124,17 @@ export function markCatalogueFailure(now = Date.now()) {
   return false
 }
 
-// 契约：成功缓存 10min，失败只退避 30s；失败退避期间直接用静态兜底，不再每次卡 6s。
+// 契约：成功缓存 10min，失败退避 30s；失败退避期间直接用静态兜底，不再每次卡 6s。
 export function catalogueStale(now = Date.now()) {
-  if (catalogue) return now - catalogue.at >= 600_000
+  if (catalogue) {
+    if (now - catalogue.at < 600_000) return false
+    // 目录过期之后同样要吃失败退避。早先这一支直接 `return now - catalogue.at >= 600_000`，
+    // catalogueFailureAt 只在 catalogue === null 时才被读 → 一旦曾经成功拿到过目录，上游目录
+    // 挂掉后每次 provider.models() 都会重打 /models 并等满 6.5s deadline（BUG #152-9 在
+    // 「已有过期目录」这个分支复发）。实测：t=601001 刷新失败后，catalogueStale(601002)、
+    // (610000)、(631000) 全部 true（期望 30s 内 false）。
+    return !catalogueFailureAt || now - catalogueFailureAt >= 30_000
+  }
   if (catalogueFailureAt) return now - catalogueFailureAt >= 30_000
   return true
 }

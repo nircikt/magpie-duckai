@@ -210,7 +210,10 @@ class Worker {
     proc.stderr?.resume?.()
     const channel = channelOf(proc.stdout)
     proc.on("exit", (code, exitSignal) => {
-      this.dead = true
+      // dead 只能由「当前这一份 proc」的 exit 置位：重建进程后旧 proc 的 exit 事件仍会异步到达，
+      // 早先无条件 this.dead = true 会把健康的新 worker 标成死的（下面 this.proc/this.channel
+      // 的清理早就有归属判定，dead 这一行漏了）。
+      if (this.proc === proc) this.dead = true
       // 进程自然/外部死亡（curl_cffi C 层崩溃、OOM、外部 taskkill）只触发 stdout end：
       // 残余 pending 会被当成完整正文收尾成「截断的 200」。非零退出直接给 channel 打失败原因。
       if (this.channel === channel && code !== 0 && channel.failure == null) {
@@ -367,9 +370,36 @@ class Worker {
       try {
         meta = JSON.parse(line)
       } catch {
-        throw new Error(`curl_cffi 传输层元数据行异常：${line.slice(0, 200)}`)
+        throw new ApiError(`curl_cffi 传输层元数据行异常：${line.slice(0, 200)}`, {
+          status: 502,
+          code: CODES.upstreamError,
+        })
       }
-      if (meta.error) throw new Error(`curl_cffi 传输失败：${meta.error}`)
+      // 串线判定：channelOf 只有一个 wake 槽，一旦上一个任务的残余 meta 行落到这里，
+      // 就会把别人的响应当自己的收尾（上面 L232 的注释正是在防这件事，但只有「不重置 busy」
+      // 一道防线）。meta.id 对不上直接失败，比静默串线好得多。
+      if (meta.id != null && String(meta.id) !== String(id)) {
+        throw new ApiError(`curl_cffi 传输层响应串线：请求 id=${id}，收到 meta.id=${meta.id}`, {
+          status: 502,
+          code: CODES.upstreamError,
+        })
+      }
+      if (meta.error) {
+        // 早先这里 throw new Error(...) → asApiError 归成 502 internal_error「插件内部错误」，
+        // 把上游/网络问题（超时、代理拒绝、DNS）算成插件自己的 bug；skill A1 要求分类正确，
+        // 网关才知道该不该重试、该不该换线路。
+        const text = String(meta.error)
+        const timedOut = /timed?\s*out|timeout|读超时|连接超时/i.test(text)
+        const transportError = new ApiError(`curl_cffi 传输失败：${text.slice(0, 300)}`, {
+          status: timedOut ? 504 : 502,
+          code: timedOut ? CODES.upstreamTimeout : CODES.upstreamError,
+          retryHint: timedOut ? "upstream" : "",
+        })
+        // worker 进程与 curl_cffi 会话都还健康（python 只是把这一次请求的失败如实报上来），
+        // 别让外层 catch 连坐杀掉它 —— 见 catch 里的 keepWorker 判定。
+        transportError.keepWorker = true
+        throw transportError
+      }
       // 握手完成：长流靠 idle watchdog + 外层 signal 控制，不再用固定总时长误杀连续输出。
       clearTimeout(totalTimer)
       totalTimer = undefined
@@ -508,8 +538,29 @@ class Worker {
       })
     } catch (error) {
       cleanup()
-      this.kill(error)
-      reject(signal?.aborted ? Object.assign(new Error("请求已被取消"), { name: "AbortError" }) : error)
+      // 不是所有失败都该连坐杀掉 worker：meta.error 那一类（上游 429/418、代理拒绝、DNS、
+      // 连接被重置）发生在 python 侧的「本次请求」上，进程与 curl_cffi 会话都还健康。早先这里
+      // 无条件 this.kill(error) → 每撞一次 429 都要重新付出 worker 冷启（进程启动 + 会话重建），
+      // 而限流是 duck.ai 的常态。只有传输层真坏了（串线、通道关闭、写不进 stdin、空闲超时、
+      // 取消）才杀。keepWorker 由抛错点自己声明。
+      if (!error?.keepWorker) this.kill(error)
+      // 取消要按 499/504 分类（与 relay.mjs 的 cancelErrorOf 同一规则）：早先一律
+      // Object.assign(new Error("请求已被取消"), { name: "AbortError" }) → asApiError 看到
+      // AbortError 就归成 504「等待上游超时」，用户主动点停止被记成上游超时，网关还可能重试。
+      // skill §4：499 是用户取消，别当失败；反之真超时不能被记成取消。
+      if (signal?.aborted) {
+        const reason = signal.reason
+        reject(
+          reason?.name === "TimeoutError"
+            ? new ApiError(`等待上游超时：${String(reason?.message ?? "").slice(0, 160)}`, {
+                status: 504,
+                code: CODES.upstreamTimeout,
+              })
+            : new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest }),
+        )
+      } else {
+        reject(error)
+      }
       this.finishTask()
     }
   }

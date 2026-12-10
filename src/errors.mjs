@@ -1,4 +1,5 @@
 // 上游错误分类与 OpenAI 形状的错误响应。
+import { RATE_LIMIT_BASE_MS } from "./context.mjs"
 
 export const CODES = Object.freeze({
   invalidRequest: "invalid_request",
@@ -40,6 +41,10 @@ export function asApiError(error, fallback = "插件内部错误") {
       status,
       code,
       retryHint: typeof error?.retryHint === "string" ? error.retryHint : "",
+      // signIn 也要透传：早先只带 status/code/retryHint，于是「普通对象 + signIn:"expired"」
+      // 经 asApiError 之后 signIn 变空串（实测 {status:403,code:sign_in_required,signIn:""}），
+      // 而 x-magpie-sign-in 头正是靠它 —— 这一层是保住 signIn 的最后关口。
+      signIn: typeof error?.signIn === "string" ? error.signIn : "",
     })
   }
   return new ApiError(message, { status: 502, code: CODES.internalError })
@@ -70,6 +75,41 @@ export function errorResponse(status, code, message, headers = {}) {
   })
 }
 
+// 429 的 Retry-After（秒）。skill §4 / battle-tested J16/N5：429 必带 Retry-After。
+// 早先全仓 0 处写这个响应头（只有 challenge.mjs 在**读**上游的），classifyUpstream 算好的
+// retryHint 又在 openChatStream 重抛时被丢掉 → 按 OpenAI 约定读 Retry-After 的客户端拿不到
+// 冷却时间。magpie 网关自身按错误体文案分类（A3 已合规），受益方是直连 /v1 的第三方客户端。
+export function retryAfterOf(error) {
+  const mapped = error instanceof ApiError ? error : asApiError(error)
+  if (mapped.retryHint === "exhausted") {
+    // 硬耗尽：当日/当周额度按 UTC 00:00 重置 → 给到下一个 UTC 午夜的秒数。
+    const now = new Date()
+    const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0)
+    return Math.max(1, Math.ceil((next - now.getTime()) / 1000))
+  }
+  if (mapped.retryHint === "rate-limited" || mapped.retryHint === "upstream") {
+    return Math.max(1, Math.round(RATE_LIMIT_BASE_MS / 1000))
+  }
+  return 0
+}
+
+// 统一的错误响应出口：从任意错误生成 Response，带上 x-magpie-sign-in 与 429 的 Retry-After。
+// 早先四处 catch 各自调 errorResponse(status, code, message) 三参形式，只有 relayChat 的握手
+// 那一处传了 signIn 头 → 同一个「登录已失效」在握手阶段能标记账号，在正文聚合 / 生图 / loader
+// 兜底三个阶段不能（全仓 grep x-magpie-sign-in 只有一处命中）。
+export function errorResponseOf(error, { status, code } = {}) {
+  const mapped = asApiError(error)
+  const finalStatus = Number(mapped.status) || Number(status) || 502
+  const finalCode = mapped.code || code || CODES.upstreamError
+  const headers = {}
+  if (mapped.signIn) headers["x-magpie-sign-in"] = mapped.signIn
+  if (finalStatus === 429) {
+    const secs = retryAfterOf(mapped)
+    if (secs > 0) headers["retry-after"] = String(secs)
+  }
+  return errorResponse(finalStatus, finalCode, mapped.message, headers)
+}
+
 export function errorFrame(error) {
   const mapped = asApiError(error)
   const status = Number(mapped.status) || 502
@@ -88,7 +128,9 @@ export function errorFrame(error) {
 }
 
 // 嵌套信封：{error:{type,message}} / {data:{type,message}} —— 向内找第一个自带 type/message 的对象。
-function envelopeOf(json) {
+// 导出给 relay.mjs 复用：SSE 帧层与 HTTP body 层必须同源判据，否则同一个上游形状
+// 在 body 层被正确分类、在帧层被判成 ignored（429 分类丢失 → 退化成 502 空回答）。
+export function envelopeOf(json) {
   let node = json
   for (let depth = 0; depth < 4; depth++) {
     if (!node || typeof node !== "object" || Array.isArray(node)) break
@@ -99,6 +141,34 @@ function envelopeOf(json) {
     node = next
   }
   return json
+}
+
+// 数组信封 → 取第一个可用对象。上游偶尔回 [{type,...}]、数组套数组、或数组里塞 JSON 字符串
+// （可能带 BOM）。导出给 relay.mjs 的 SSE 帧层复用：同一个上游形状，HTTP body 层解包了、
+// 帧层不解包就会把 [{action:"error",status:429,...}] 当正文回 200（skill A1 头号灾难）。
+export function unwrapEnvelope(json) {
+  let node = json
+  for (let depth = 0; Array.isArray(node) && depth < 4; depth++) {
+    const objectItem = node.find((item) => item && typeof item === "object" && !Array.isArray(item))
+    if (objectItem) {
+      node = objectItem
+      continue
+    }
+    const arrayItem = node.find((item) => Array.isArray(item))
+    if (arrayItem) {
+      node = arrayItem
+      continue
+    }
+    const textItem = node.find((item) => typeof item === "string" && item.trim().replace(/^\uFEFF/, "").startsWith("{"))
+    if (!textItem) return null
+    try {
+      node = JSON.parse(textItem.trim().replace(/^\uFEFF/, ""))
+    } catch {
+      return null
+    }
+  }
+  if (!node || typeof node !== "object" || Array.isArray(node)) return null
+  return node
 }
 
 export function parseUpstreamBody(text) {
@@ -112,27 +182,10 @@ export function parseUpstreamBody(text) {
   } catch {
     return { ...empty, raw, message: raw.slice(0, 400) }
   }
-  // 上游偶尔回数组信封（[{type,...}]）、数组套数组、或数组里塞 JSON 字符串（可能带 BOM）：
-  // 逐层取第一个可用对象，避免类型丢失被误判成 502 通用错误。
-  for (let depth = 0; Array.isArray(json) && depth < 4; depth++) {
-    const objectItem = json.find((item) => item && typeof item === "object")
-    if (objectItem) {
-      json = objectItem
-      continue
-    }
-    const textItem = json.find((item) => typeof item === "string" && item.trim().replace(/^\uFEFF/, "").startsWith("{"))
-    if (!textItem) {
-      json = null
-      break
-    }
-    try {
-      json = JSON.parse(textItem.trim().replace(/^\uFEFF/, ""))
-    } catch {
-      json = null
-      break
-    }
-  }
-  if (!json || typeof json !== "object") return { ...empty, raw }
+  // 数组信封（[{type,...}]）、数组套数组、数组里的 JSON 字符串（可能带 BOM）：统一交给
+  // unwrapEnvelope 逐层取第一个可用对象，避免类型丢失被误判成 502 通用错误。
+  json = unwrapEnvelope(json)
+  if (!json) return { ...empty, raw }
   const env = envelopeOf(json)
   const message =
     (typeof json.error === "string" && json.error) ||
