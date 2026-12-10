@@ -50,7 +50,7 @@ export function paidIdsOf(meta) {
 
 // 凭据读取：新账号落库为顶层 key（BUG#3 铁律），旧账号可能仍是 access；key 优先。
 export function accessOf(auth) {
-  return String(auth?.key ?? auth?.access ?? "")
+  return String(auth?.key || auth?.access || "")
 }
 
 export function accountLabelOf(auth) {

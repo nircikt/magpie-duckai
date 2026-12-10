@@ -143,7 +143,12 @@ export function toUpstream(parts) {
 }
 
 export function buildHistory(messages, options = {}) {
-  const parts = trimParts(mergeAdjacent(foldSystem(toParts(messages))), options)
+  const raw = toParts(messages)
+  const instructions = raw.filter((p) => p.role === "system").map((p) => p.text).join("\n\n")
+  const rest = raw.filter((p) => p.role !== "system")
+  const budget = Number.isFinite(options.budget) ? Math.max(0, options.budget - instructions.length) : options.budget
+  const trimmed = trimParts(mergeAdjacent(rest), { ...options, ...(budget === 0 ? { budget: 0 } : { budget }) })
+  const parts = foldSystem(instructions ? [{ role: "system", text: instructions }, ...trimmed] : trimmed)
   const history = toUpstream(parts)
   const characters = history.reduce(
     (sum, message) => sum + message.content.reduce((inner, part) => inner + part.text.length, 0),

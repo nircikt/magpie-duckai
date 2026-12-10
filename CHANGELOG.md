@@ -1,3 +1,22 @@
+# 1.1.2
+
+三轮全面自检修复（67 单测全绿 + check 5/5 + 源码直连 live 复验）：
+
+- **P0 正文空格丢失**：`stripMarkers().trim()` 把逐 token 的空格/换行全部吞掉，非流式与流式正文粘连（实测 `the quick brown fox…` → `thequickbrownfox…`）；改为只剥控制标记、保留空白。live 复验非流式/流式均完整保留空格。
+- **P0 空输入 200 占位**：`messages:[]`、单条空 user 原返回 200 `"Understood."`；现在校验非 system 消息必须有实际内容，否则 400。
+- **P0 字面 [DONE] 泄漏**：正文里出现 `[DONE]` 字样会提前终止并把原始 JSON 帧漏进回答；`readFrame` 改为先解析 JSON 再判终止标记。
+- **P0 system 被裁剪丢弃**：超预算时 `trimParts` 先跑、system 随后被丢；改为先提取 system、按剩余预算裁剪、再折叠回第一条 user，测试断言 system 必保留。
+- **P0 传输失败变截断 200**：cffi `Worker.kill()`/超时原把失败转成干净 EOF；现在 channel 携带 failure，流以错误结束（499/504），不再静默截断。
+- **P0 Python 流中异常挂死**：`bin/transport.py` 异常分支缺 `__END_<id>__`；现在补 SSE 错误帧 + END，调用方能正常收尾。
+- **P1 并发绕过节流**：并发 `openChatStream` 绕过 1.5s 最小间隔；`takeChatGap` 串行锁保证间隔。
+- **P1 挑战 manager 重复创建**：`challengeManagerFor` 并发竞态；pending 去重。代理模式下挑战 GET 也走 cffi（与对话同出口）。
+- **P1 目录失败无退避**：模型目录失败后每次请求都打上游；加失败时间戳 + 30s 退避，兜底目录仍打 `magpie.fellBack`。
+- **P1 空 efforts 被复活**：上游显式 `supportedReasoningEffort:[]` 被静态兜底覆盖；现在尊重上游空数组。
+- **P1 生图 size 空转**：`size` 被接受但从不转发；上游不接受尺寸参数，非 `auto` 明确 400。
+- **P1 凭据/签到/用量误判**：`accessOf` 改 `key || access`（空 key 不丢旧凭据）；`checkinKey` 纳入 key；签到无上游发放凭据，不再虚报 `claimed`（首次即 `done`）；`usage` 仅 401+sign_in_required+非匿名才标 expired，`readStatus` 保留原始 HTTP 状态（匿名 WAF 403 不误杀）。
+- **P1 stream 默认值**：OpenAI 默认非流式，`wantsStream` 改为 `body.stream === true`。
+- **P2 图像/解析健壮性**：partial-image 半成品不再当成功（只收 final）；SSE 多行 data 拼接解析；错误体容忍 BOM 与数组信封；usage/checkin 透传 signal 与注入 fetch；cffi 拿到 Response 后 60s 不读 body 自动释放 worker；chat/image 补 abort 竞态预检。
+
 # 1.1.1
 
 二次自检修复（56 单测全绿 + live 复验）：

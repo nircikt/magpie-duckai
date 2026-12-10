@@ -1,11 +1,12 @@
 // 每日签到：确认当日额度已刷新（Duck.ai 的额度在 UTC 0 点重置），并记连续天数。
+import { accessOf } from "./auth.mjs"
 import { claimToday, nextUtcMidnight, readRecord, utcDay } from "./state.mjs"
 
 export function checkinKey(auth) {
   return (
     String(auth?.uid ?? "").trim() ||
     String(auth?.accountId ?? "").trim() ||
-    String(auth?.access ?? "").slice(0, 24) ||
+    accessOf(auth).slice(0, 24) ||
     "duckai"
   )
 }
@@ -29,7 +30,7 @@ export async function checkinOf({ auth, status, now = new Date() }) {
     if (status?.status === 429) {
       return { outcome: "failed", message, until: nextUtcMidnight(now).toISOString() }
     }
-    if (status?.status === 401 || status?.status === 403) {
+    if (status?.status === 401 && !auth?.anonymous) {
       return { outcome: "failed", message: `登录已失效：${message}`, until: nextUtcMidnight(now).toISOString() }
     }
     return { outcome: "failed", message, until: new Date(now.getTime() + 30 * 60_000).toISOString() }
@@ -47,9 +48,9 @@ export async function checkinOf({ auth, status, now = new Date() }) {
   }
 
   return {
-    outcome: "claimed",
+    outcome: "done",
     streak,
-    message: `签到成功：连续 ${streak} 天 · ${describeStatus(status)} · 额度每日 00:00 UTC 重置`,
+    message: `今日额度窗口已确认：连续 ${streak} 天 · ${describeStatus(status)} · Duck.ai 在 00:00 UTC 自动重置，无需签到`,
     until: nextUtcMidnight(now).toISOString(),
   }
 }

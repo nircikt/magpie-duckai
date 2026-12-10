@@ -18,7 +18,9 @@ let challengePromise = null
 // 挑战链按出口隔离：不同代理出口/IP 的挑战不能混用（A 出口解的挑战被 B 出口消费会 418）。
 // key = baseUrl | userAgent | effectiveProxy。同出口的多账号共享一条滚动链（正确）。
 const challengeManagers = new Map()
+const pendingManagers = new Map()
 let lastChatAt = 0
+let gapChain = Promise.resolve()
 
 async function challengeModule() {
   challengePromise ??= import("./challenge.mjs").catch((error) => {
@@ -31,19 +33,44 @@ async function challengeModule() {
   return challengePromise
 }
 
+async function challengeFetchFor(fetchImpl) {
+  const explicit = String(process.env.DUCKAI_PROXY ?? "").trim()
+  if (!explicit) return fetchImpl
+  // 插件选项里显式配了代理时，宿主 fetch 的代理是启动时固化的，可能仍是旧出口；
+  // 挑战 GET 必须和 chat POST 走同一个出口，否则挑战会被另一个 IP 消费（418）。
+  return async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : String(input?.url ?? "")
+    return cffiFetch({
+      url,
+      method: String(init.method ?? "GET").toUpperCase(),
+      headers: init.headers,
+      body: init.body,
+      timeoutMs: STATUS_TIMEOUT_MS,
+      proxy: explicit,
+      signal: init.signal,
+    })
+  }
+}
+
 export async function challengeManagerFor({ userAgent = UA, fetchImpl = fetch, baseUrl = "https://duck.ai" } = {}) {
   const key = `${baseUrl}|${userAgent}|${effectiveProxy()}`
   const existing = challengeManagers.get(key)
   if (existing) return existing
-  const module = await challengeModule()
-  const manager = new module.ChallengeManager({
-    baseUrl,
-    userAgent,
-    fetchImpl,
-    logger: { debug: () => {}, warn: () => {} },
-  })
-  challengeManagers.set(key, manager)
-  return manager
+  const pending = pendingManagers.get(key)
+  if (pending) return pending
+  const task = (async () => {
+    const module = await challengeModule()
+    const manager = new module.ChallengeManager({
+      baseUrl,
+      userAgent,
+      fetchImpl: await challengeFetchFor(fetchImpl),
+      logger: { debug: () => {}, warn: () => {} },
+    })
+    challengeManagers.set(key, manager)
+    return manager
+  })().finally(() => pendingManagers.delete(key))
+  pendingManagers.set(key, task)
+  return task
 }
 
 export function invalidateChallenge(reason = "reset") {
@@ -51,9 +78,10 @@ export function invalidateChallenge(reason = "reset") {
 }
 
 export async function disposeChallenge() {
-  const managers = [...challengeManagers.values()]
+  const managers = [...challengeManagers.values(), ...pendingManagers.values()]
   challengeManagers.clear()
-  await Promise.all(managers.map((m) => m.dispose?.().catch?.(() => {})))
+  pendingManagers.clear()
+  await Promise.all(managers.map((item) => Promise.resolve(item).then((m) => m.dispose?.().catch?.(() => {})).catch(() => {})))
 }
 
 export function buildChatBody({ history, model, reasoningEffort = "", webSearch = false, image = false }) {
@@ -103,6 +131,19 @@ async function sendChat({ chatBase, headers, body, timeoutMs, signal }) {
   return response
 }
 
+// 串行化“取请求间隔”这一段：并发 openChatStream 不能同时看到同一个 lastChatAt 而一起冲出去。
+async function takeChatGap(signal) {
+  const run = gapChain.then(async () => {
+    if (signal?.aborted) throw new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
+    const gap = MINIMUM_GAP_MS - (Date.now() - lastChatAt)
+    if (gap > 0) await new Promise((resolve) => setTimeout(resolve, gap))
+    if (signal?.aborted) throw new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
+    lastChatAt = Date.now()
+  })
+  gapChain = run.catch(() => {})
+  return run
+}
+
 // chat：取挑战 → 发请求 → 提交滚动挑战；418 ERR_CHALLENGE 自动换新挑战重试一次。
 export async function openChatStream({
   history,
@@ -123,16 +164,14 @@ export async function openChatStream({
   let lastFailure = null
   for (let attempt = 0; attempt < 3; attempt++) {
     if (signal?.aborted) throw new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
-    // 最小请求间隔：降低突发触发出口风控（418 ERR_BN_LIMIT）的概率。
-    const gap = MINIMUM_GAP_MS - (Date.now() - lastChatAt)
-    if (gap > 0) await new Promise((resolve) => setTimeout(resolve, gap))
+    // 最小请求间隔：串行取槽，避免并发请求同时绕过 MINIMUM_GAP_MS。
+    await takeChatGap(signal)
     const lease = await manager.acquire({ reason: `chat:${model}` })
     // 第 3 次尝试是降级形态：去掉 reasoningEffort 与联网开关，只发最朴素的对话体。
     const attemptBody =
       attempt < 2 ? body : buildChatBody({ history, model, reasoningEffort: "", webSearch: false, image: false })
     let response
     try {
-      lastChatAt = Date.now()
       response = await sendChat({
         chatBase,
         headers: buildChatHeaders({ authorization, userAgent, challengeHeader: lease.header }),
@@ -237,7 +276,8 @@ export async function readStatus({ authorization, fetchImpl = fetch, chatBase = 
   const text = await response.text()
   if (!response.ok) {
     const mapped = classifyUpstream(response.status, text)
-    return { ok: false, status: mapped.status, code: mapped.code, message: mapped.message }
+    // 保留原始 HTTP 状态：401 才是身份失效，403 可能是 WAF/地区限制，不能一律当过期。
+    return { ok: false, status: response.status, code: mapped.code, message: mapped.message }
   }
   try {
     return { ok: true, status: response.status, body: JSON.parse(text) }

@@ -74,6 +74,46 @@ test("readFrame 区分角色", () => {
   assert.equal(readFrame(JSON.stringify({ role: "assistant", reasoning: "r" })).kind, "reasoning")
 })
 
+test("逐帧保留空格与换行（不把 token 粘成一块）", async () => {
+  const raw = sse({ role: "assistant", message: "Hello" }) + sse({ role: "assistant", message: " world" }) + sse({ role: "assistant", message: "\n\nline" })
+  const result = await collectFrames(source([raw]))
+  assert.equal(result.content, "Hello world\n\nline")
+})
+
+test("正文里的字面 [DONE] 不会提前终止或泄漏原始 JSON", async () => {
+  const raw = sse({ role: "assistant", message: "SSE 的结束标记写作 [DONE]，后面还有" }) + sse({ role: "assistant", message: "第二句" })
+  const result = await collectFrames(source([raw]))
+  assert.match(result.content, /第二句/)
+  assert.doesNotMatch(result.content, /"role":/)
+})
+
+test("多行 data 拼成的 JSON 仍能解析", async () => {
+  const raw = 'data: {"role":"assistant","me\n' + 'data: ssage":"多行"}\n\n'
+  const result = await collectFrames(source([raw]))
+  assert.equal(result.content, "多行")
+})
+
+test("只有 partial-image 不算成功结果", async () => {
+  const raw = sse({ role: "partial-image", id: "i1", result: "PP", format: "png" }) + "data: [DONE]\n\n"
+  const result = await collectImages(source([raw]))
+  assert.equal(result.images.length, 0)
+})
+
+test("已取消的流推 499 错误帧", async () => {
+  const controller = new AbortController()
+  controller.abort()
+  const stream = streamToOpenAI({ source: source([]), model: "gpt-6-luna", signal: controller.signal })
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let text = ""
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    text += decoder.decode(value, { stream: true })
+  }
+  assert.match(text, /"status":499|"status": 499/)
+})
+
 test("流式空回答推错误帧而非 200 占位正文", async () => {
   const stream = streamToOpenAI({ source: source(["data: [DONE]\n\n"]), model: "gpt-6-luna" })
   const reader = stream.getReader()

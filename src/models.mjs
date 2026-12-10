@@ -14,6 +14,7 @@ import {
 } from "./context.mjs"
 
 let catalogue = null // { at, models }
+let catalogueFailureAt = 0 // 最近一次目录刷新失败的时间（失败 TTL 30s）
 
 // 动态目录失败标记：宿主据此知道这是兜底而非真实目录（局部成功不标）。
 export const FELL_BACK = Symbol.for("magpie.fellBack")
@@ -88,22 +89,37 @@ export function adoptCatalogue(payload, { now = Date.now() } = {}) {
     const tiers = Array.isArray(entry.accessTier) ? entry.accessTier.map(String) : []
     const free = tiers.includes("free")
     const fallback = definitionOf(id)
-    const efforts = normalizeEfforts(entry.supportedReasoningEffort ?? fallback.efforts)
+    const rawEfforts = entry.supportedReasoningEffort
+    // 上游显式给空数组 = 该模型确实没有思考档；不能复活静态兜底（否则宿主显示无效档位，发送即 400）。
+    const efforts = Array.isArray(rawEfforts) ? normalizeEfforts(rawEfforts) : fallback.efforts
     models.push({
       id,
       name: String(entry.name ?? fallback.name ?? id),
       tier: free ? "free" : String(entry.tier ?? "") || (PAID_MODELS.find((m) => m.id === id)?.tier ?? "plus"),
       vision: entry.supportsImageUpload === true,
       webSearch: Array.isArray(entry.supportedTools) && entry.supportedTools.includes("WebSearch"),
-      efforts: efforts.length > 0 ? efforts : fallback.efforts,
+      efforts,
     })
   }
   if (models.length === 0) return false
   catalogue = { at: now, models }
+  catalogueFailureAt = 0
   return true
 }
 
+export function markCatalogueFailure(now = Date.now()) {
+  catalogueFailureAt = now
+  return false
+}
+
+// 契约：成功缓存 10min，失败只退避 30s；失败退避期间直接用静态兜底，不再每次卡 6s。
 export function catalogueStale(now = Date.now()) {
+  if (catalogue) return now - catalogue.at >= 600_000
+  if (catalogueFailureAt) return now - catalogueFailureAt >= 30_000
+  return true
+}
+
+export function catalogueFallback(now = Date.now()) {
   return !catalogue || now - catalogue.at >= 600_000
 }
 
@@ -166,4 +182,5 @@ export function clampEffort(def, requested) {
 
 export function resetCatalogue() {
   catalogue = null
+  catalogueFailureAt = 0
 }

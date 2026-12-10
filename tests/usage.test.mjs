@@ -14,10 +14,11 @@ test.after(() => rmSync(dir, { recursive: true, force: true }))
 
 const OK_STATUS = { ok: true, status: 200, body: { status: "0" } }
 
-test("签到第一次是 claimed，第二次是 done", async () => {
+test("额度窗口确认：第一次 done，第二次 done（不虚报签到）", async () => {
   const auth = { uid: "u1", accountId: "账号 1" }
   const first = await checkinOf({ auth, status: OK_STATUS, now: new Date("2026-12-07T04:00:00Z") })
-  assert.equal(first.outcome, "claimed")
+  assert.equal(first.outcome, "done")
+  assert.match(first.message, /无需签到/)
   assert.equal(first.streak, 1)
   assert.equal(first.until, "2026-12-08T00:00:00.000Z")
 
@@ -44,9 +45,11 @@ test("上游 429 时签到失败并给出重试时间", async () => {
   assert.equal(result.until, "2026-12-08T00:00:00.000Z")
 })
 
-test("签到键优先用 uid", () => {
+test("签到键优先用 uid/key，不把不同 key 混成一个账号", () => {
   assert.equal(checkinKey({ uid: "a", accountId: "b" }), "a")
   assert.equal(checkinKey({ accountId: "b" }), "b")
+  assert.notEqual(checkinKey({ key: "aaa" }), checkinKey({ key: "bbb" }))
+  assert.equal(checkinKey({ access: "legacy-token" }), "legacy-token".slice(0, 24))
 })
 
 test("额度窗口映射", () => {
@@ -85,6 +88,14 @@ test("usage 汇总匿名与订阅两种形态", () => {
   assert.equal(plus.plan, "PLUS")
   assert.equal(plus.until, 123)
   assert.equal(plus.windows.length, 3)
+})
+
+test("只有 401 才标记登录过期，匿名 403 保持 kept", () => {
+  const base = { plan: "", paidModelCount: 0, freeModelCount: 6 }
+  const anon403 = usageOf({ auth: { label: "匿名", anonymous: true }, status: { ok: false, status: 403, code: "sign_in_required" }, ...base })
+  assert.equal(anon403.signIn, "kept")
+  const sub401 = usageOf({ auth: { label: "a@b.c" }, status: { ok: false, status: 401, code: "sign_in_required" }, ...base })
+  assert.equal(sub401.signIn, "expired")
 })
 
 test("免费额度窗口是纯文本行", () => {

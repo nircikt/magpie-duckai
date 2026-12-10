@@ -39,6 +39,7 @@ test("旧账号 access 形状仍可读（key 优先兼容）", async () => {
   const { accessOf, isAnonymous, statusOfAuth } = await import("../src/auth.mjs")
   assert.equal(accessOf({ access: "anonymous" }), "anonymous")
   assert.equal(accessOf({ key: "k", access: "old" }), "k")
+  assert.equal(accessOf({ key: "", access: "valid-old" }), "valid-old")
   assert.equal(isAnonymous({ access: "anonymous" }), true)
   assert.equal(statusOfAuth({ key: "anonymous" }).anonymous, true)
 })
@@ -93,6 +94,22 @@ test("生图请求参数校验", async () => {
     body: JSON.stringify({ prompt: "duck", n: 3 }),
   })
   assert.equal(many.status, 400)
+  const sized = await loader.fetch("https://duck.ai/v1/images/generations", {
+    method: "POST",
+    body: JSON.stringify({ prompt: "duck", size: "1024x1024" }),
+  })
+  assert.equal(sized.status, 400)
+  assert.match((await sized.json()).error.message, /不接受尺寸/)
+})
+
+test("空文本消息不返回 200 占位回答", async () => {
+  const plugin = await pluginOf()
+  const loader = await plugin.auth.loader(async () => anon)
+  const empty = await loader.fetch("https://duck.ai/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6-luna", messages: [{ role: "user", content: "" }] }),
+  })
+  assert.equal(empty.status, 400)
 })
 
 test("卡片操作返回对应地址", async () => {

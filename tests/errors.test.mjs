@@ -38,6 +38,14 @@ test("parseUpstreamBody 读 overrideCode 与 message", () => {
   assert.equal(body.message, "no")
 })
 
+test("parseUpstreamBody 容忍 BOM 与数组信封", () => {
+  const bom = parseUpstreamBody("\uFEFF" + JSON.stringify({ type: "ERR_USER_LIMIT", message: "no" }))
+  assert.equal(bom.type, "ERR_USER_LIMIT")
+  const arr = parseUpstreamBody(JSON.stringify([{ type: "ERR_CHALLENGE", message: "challenge" }]))
+  assert.equal(arr.type, "ERR_CHALLENGE")
+  assert.equal(arr.message, "challenge")
+})
+
 test("asApiError 保留状态与超时语义", () => {
   const timeout = asApiError(Object.assign(new Error("aborted"), { name: "TimeoutError" }))
   assert.equal(timeout.status, 504)

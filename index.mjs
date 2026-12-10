@@ -17,6 +17,7 @@ import {
 import { CODES, asApiError, errorResponse } from "./src/errors.mjs"
 import {
   allModelIds,
+  catalogueFallback,
   catalogueStale,
   clampEffort,
   definitionFor,
@@ -24,7 +25,7 @@ import {
   modelTable,
   staticTable,
 } from "./src/models.mjs"
-import { buildHistory } from "./src/history.mjs"
+import { buildHistory, textOfContent } from "./src/history.mjs"
 import { imageHistoryOf, imageResponseBody, readImageRequest } from "./src/images.mjs"
 import { accountLabelOf, accessOf, subscriptionMeta, subscriptionValid, statusOfAuth } from "./src/auth.mjs"
 import { openChatStream, readStatus, refreshSubscriptionToken } from "./src/upstream.mjs"
@@ -77,12 +78,15 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
     if (catalogueInFlight) return catalogueInFlight
     catalogueInFlight = (async () => {
       try {
-        const { listCatalogue } = await import("./src/upstream.mjs")
-        const payload = await listCatalogue({ statusBase: chatBase })
-        const { adoptCatalogue } = await import("./src/models.mjs")
-        return adoptCatalogue(payload)
+        const [{ listCatalogue }, models] = await Promise.all([
+          import("./src/upstream.mjs"),
+          import("./src/models.mjs"),
+        ])
+        const payload = await listCatalogue({ statusBase: chatBase, fetchImpl })
+        return models.adoptCatalogue(payload)
       } catch {
-        return false
+        const { markCatalogueFailure } = await import("./src/models.mjs")
+        return markCatalogueFailure()
       } finally {
         catalogueInFlight = null
       }
@@ -114,7 +118,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
 
   const relayChat = async ({ body, auth, signal }) => {
     const info = statusOf(auth)
-    const wantsStream = body?.stream !== false
+    const wantsStream = body?.stream === true
     const includeUsage = body?.stream_options?.include_usage === true
     const rawModel = body?.model
     const definition = definitionFor(rawModel, { paidIds: info.paidIds })
@@ -129,7 +133,16 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
       return errorResponse(400, CODES.invalidRequest, `图像模型请走 POST /images/generations（model 可省略）`)
     }
 
-    const { history, characters } = buildHistory(body?.messages)
+    const messages = Array.isArray(body?.messages) ? body.messages : []
+    const hasContent = messages.some((m) => {
+      const role = String(m?.role ?? "user").toLowerCase()
+      if (role === "system" || role === "developer") return false
+      return textOfContent(m?.content).trim().length > 0 || (Array.isArray(m?.tool_calls) && m.tool_calls.length > 0)
+    })
+    if (!hasContent) {
+      return errorResponse(400, CODES.invalidRequest, "messages 里没有可发送的内容（全是空文本或只有 system）")
+    }
+    const { history, characters } = buildHistory(messages)
     if (history.length === 0) {
       return errorResponse(400, CODES.invalidRequest, "messages 里没有可发送的内容（全是空文本）")
     }
@@ -182,6 +195,10 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
       }
     }
     if (signal) signal.addEventListener("abort", onAbort, { once: true })
+    if (signal?.aborted) {
+      cancelUpstream()
+      return errorResponse(499, CODES.invalidRequest, "请求已被取消")
+    }
 
     const modelLabel = String(rawModel ?? definition.id)
     if (wantsStream) {
@@ -207,6 +224,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
           promptChars: characters,
           includeUsage,
           onCancel: cancelUpstream,
+          signal,
         }),
       )
     }
@@ -229,6 +247,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
             cancelUpstream()
           }
         })(),
+        { signal },
       )
       if (collected.empty) {
         return errorResponse(
@@ -265,6 +284,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
       return errorResponse(mapped.status || 400, mapped.code || CODES.invalidRequest, mapped.message)
     }
     const info = statusOf(auth)
+    if (signal?.aborted) return errorResponse(499, CODES.invalidRequest, "请求已被取消")
     try {
       const upstream = await openChatStream({
         history: imageHistoryOf(request.prompt),
@@ -291,6 +311,10 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         }
       }
       if (signal) signal.addEventListener("abort", onAbort, { once: true })
+      if (signal?.aborted) {
+        cancelUpstream()
+        return errorResponse(499, CODES.invalidRequest, "请求已被取消")
+      }
       const collected = await collectImages(
         (async function* () {
           if (!reader) return
@@ -308,6 +332,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
             cancelUpstream()
           }
         })(),
+        { signal },
       )
       if (collected.images.length === 0) {
         return errorResponse(
@@ -423,12 +448,14 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         return { key: refreshed.access, expires: refreshed.expires }
       },
 
-      async usage(getAuth) {
+      async usage(getAuth, _provider, { signal } = {}) {
         const auth = await activeAuth(getAuth)
         const info = statusOf(auth)
         const status = await readStatus({
           authorization: info.anonymous ? undefined : accessOf(auth),
           chatBase,
+          fetchImpl,
+          signal,
         }).catch((error) => ({ ok: false, status: 503, message: String(error?.message ?? error) }))
 
         const table = modelTable({ paidIds: info.paidIds })
@@ -446,12 +473,14 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         }
       },
 
-      async checkin(getAuth) {
+      async checkin(getAuth, _provider, { signal } = {}) {
         const auth = await activeAuth(getAuth)
         const info = statusOf(auth)
         const status = await readStatus({
           authorization: info.anonymous ? undefined : accessOf(auth),
           chatBase,
+          fetchImpl,
+          signal,
         }).catch((error) => ({ ok: false, status: 503, message: String(error?.message ?? error) }))
         return checkinOf({ auth, status })
       },
@@ -548,7 +577,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         await ensureCatalogue()
         const table = modelsFor(auth)
         // 目录刷新失败（仍 stale）→ 标记兜底，宿主据此知道这不是真实 live 目录。
-        if (catalogueStale()) table[FELL_BACK] = true
+        if (catalogueFallback()) table[FELL_BACK] = true
         return table
       },
     },

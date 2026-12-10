@@ -10,7 +10,7 @@
 - **流式与非流式对话**：OpenAI 兼容 `chat.completion` / `chat.completion.chunk`，带 usage 估算。
 - **联网搜索**：透传 duck.ai 的 WebSearch 工具（`web_search: true` 或 tools 里带 `web_search`）。
 - **思考档位**：`reasoning_effort`（none / low / medium）按模型能力自动夹取，不支持的档位不发。
-- **图像生成**：`POST /v1/images/generations`，一次一张，返回 base64（实测 1024×1024）。
+- **图像生成**：`POST /v1/images/generations`，一次一张，返回 base64（实测 1024×1024）。上游不接受尺寸参数：`size` 只允许省略或 `auto`，传具体尺寸会明确 400（回包里的尺寸是上游实际输出）。
 - **动态模型目录**：启动后自动读取上游 `/duckchat/v1/models`，读不到时回退内置静态表。
 - **额度与活动权益**：账号卡片显示订阅计划、付费模型解锁数、官方额度窗口（6 小时 / 日 / 周 / 月）与活动赠送余额；匿名账号显示免费额度说明（每日 00:00 UTC 重置）。
 - **每日签到**：`auth.checkin` 钩子——每天确认当日额度已刷新并记录连续天数，结果直接显示在用量页账号卡片上（手动：`magpie accounts checkin`；自动：设置 → 用量 → 插件 → Daily check-in）。
@@ -63,16 +63,16 @@ magpie plugin add github:nircikt/magpie-duckai
 
 目录会跟随上游动态更新，模型名以实际返回为准。
 
-> **关于看图 / PDF**：上游模型在 duck.ai 网页里支持图片与 PDF 上传，但本插件的对话通道目前只���发文本——inline base64 图片实测被上游拒（400），也没有可用的独立上传端点。因此模型能力诚实声明为不支持图片/PDF 输入（`attachment:false`），不会虚假宣称「能看图」。生图（输出图片）走 `/v1/images/generations`，正常可用。
+> **关于看图 / PDF**：上游模型在 duck.ai 网页里支持图片与 PDF 上传，但本插件的对话通道目前只转发文本——inline base64 图片实测被上游拒（400），也没有可用的独立上传端点。因此模型能力诚实声明为不支持图片/PDF 输入（`attachment:false`），不会虚假宣称「能看图」。生图（输出图片）走 `/v1/images/generations`，正常可用。
 
 ## 每日签到说明
 
-Duck.ai 的免费/订阅额度在 **UTC 0 点**重置。插件的「签到」= 每天探活上游状态、确认当日额度已刷新，并累计连续天数；第一次返回 `claimed`，当天再点返回 `done`，上游 429 时返回 `failed` 并标记重试时间。签到结果展示在用量页，不做任何绕过验证的操作。
+Duck.ai 的免费/订阅额度在 **UTC 0 点**重置。插件的「签到」= 每天探活上游状态、确认当日额度已刷新，并累计连续天数；上游没有独立的签到发放接口，所以第一次与当天再点都返回 `done`（不虚报 `claimed`），上游 429 时返回 `failed` 并标记重试时间。签到结果展示在用量页，不做任何绕过验证的操作。
 
 ## 自检
 
 ```bash
-npm test            # 54 个离线单测
+npm test            # 67 个离线单测
 npm run check       # 体检：jsdom / python / curl_cffi / 配置完整性
 ```
 

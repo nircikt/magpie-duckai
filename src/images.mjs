@@ -18,7 +18,13 @@ export function readImageRequest(body) {
 
   const size = body?.size === undefined || body?.size === null ? "auto" : String(body.size)
   if (!SIZES.has(size)) {
-    throw new ApiError(`size 只接受 auto / 1024x1024 / 1024x1536 / 1536x1024，收到 ${size}`, {
+    throw new ApiError(`size 只接受 auto，收到 ${size}`, {
+      status: 400,
+      code: CODES.invalidRequest,
+    })
+  }
+  if (size !== "auto") {
+    throw new ApiError("Duck.ai 上游不接受尺寸参数，请省略 size 或用 auto（回包里的 size 是上游实际尺寸）", {
       status: 400,
       code: CODES.invalidRequest,
     })

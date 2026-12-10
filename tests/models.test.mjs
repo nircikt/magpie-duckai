@@ -4,8 +4,11 @@ import test from "node:test"
 import {
   adoptCatalogue,
   allModelIds,
+  catalogueFallback,
+  catalogueStale,
   clampEffort,
   definitionFor,
+  markCatalogueFailure,
   modelTable,
   paidIdsFor,
   resetCatalogue,
@@ -78,4 +81,35 @@ test("目录为空时回退静态表", () => {
   resetCatalogue()
   assert.equal(adoptCatalogue({ models: [] }), false)
   assert.equal(Object.keys(modelTable({ paidIds: [] })).length, 7)
+})
+
+test("上游显式空 efforts 不被静态兜底复活", () => {
+  resetCatalogue()
+  assert.equal(
+    adoptCatalogue({
+      models: [
+        {
+          id: "gpt-6-luna",
+          name: "GPT-6 Luna",
+          accessTier: ["free"],
+          supportedReasoningEffort: [],
+          supportsImageUpload: false,
+          supportedTools: [],
+        },
+      ],
+    }),
+    true,
+  )
+  const model = modelTable({ paidIds: [] })["gpt-6-luna"]
+  assert.equal(model.reasoning, false)
+  assert.equal(model.variants, undefined)
+})
+
+test("目录失败 30s 内不重试，30s 后 stale；仍标记兜底", () => {
+  resetCatalogue()
+  markCatalogueFailure(1_000)
+  assert.equal(catalogueStale(1_000 + 29_999), false)
+  assert.equal(catalogueStale(1_000 + 30_000), true)
+  assert.equal(catalogueFallback(1_000 + 1), true)
+  resetCatalogue()
 })

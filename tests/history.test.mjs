@@ -122,6 +122,16 @@ test("assistant 前缀追加后仍不超过单条上限", () => {
   assert.ok(len <= 19_000, `前缀追加后 len=${len} 超过 19000`)
 })
 
+test("超预算时丢最早的轮次，但 system 必须保留", () => {
+  const messages = [
+    { role: "system", content: "必须保留的规则-SYSTEM-KEEP" },
+    ...Array.from({ length: 30 }, (_, i) => ({ role: "user", content: `第${i}轮 ` + "x".repeat(2000) })),
+  ]
+  const { history } = buildHistory(messages, { budget: 6000 })
+  assert.ok(JSON.stringify(history).includes("SYSTEM-KEEP"))
+  assert.ok(history.length >= 1)
+})
+
 test("超预算时丢最早的轮次", () => {
   const messages = Array.from({ length: 20 }, (_, index) => ({ role: index % 2 ? "assistant" : "user", content: "x".repeat(500) }))
   const { history } = buildHistory(messages, { budget: 2_000, maxMessage: 1_000 })

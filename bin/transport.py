@@ -43,6 +43,9 @@ def main() -> None:
         impersonate = req.get("impersonate", "chrome136")
         proxy = req.get("proxy") or None
         timeout = req.get("timeout", 300)
+        method = str(req.get("method") or "POST").upper()
+        meta_sent = False
+        resp = None
         try:
             key = (impersonate, proxy)
             if session is None or sess_key != key:
@@ -53,10 +56,11 @@ def main() -> None:
                         pass
                 session = creq.Session(impersonate=impersonate, proxy=proxy, timeout=timeout)
                 sess_key = key
-            resp = session.post(
+            resp = session.request(
+                method,
                 req["url"],
                 headers=req.get("headers", {}),
-                data=req.get("body", ""),
+                data=None if method in ("GET", "HEAD") else req.get("body", ""),
                 timeout=timeout,
                 stream=True,
             )
@@ -67,6 +71,7 @@ def main() -> None:
                 "headers": dict(resp.headers),
             }
             write((json.dumps(meta, ensure_ascii=False) + "\n").encode("utf-8"))
+            meta_sent = True
             for chunk in resp.iter_content(chunk_size=4096):
                 if chunk:
                     write(chunk)
@@ -76,8 +81,25 @@ def main() -> None:
             except Exception:  # noqa: BLE001
                 pass
         except Exception as exc:  # noqa: BLE001
-            fail(rid, str(exc))
+            if meta_sent:
+                # 元数据和部分正文已经写出：必须补 SSE 错误帧 + END，否则 JS 侧把错误 JSON 当正文，
+                # 且一直挂到 raw-idle 60s 才关流。
+                payload = {
+                    "action": "error",
+                    "status": 502,
+                    "type": "ERR_UPSTREAM",
+                    "message": str(exc)[:600],
+                }
+                write(b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                write(f"\n__END_{rid}__\n".encode("utf-8"))
+            else:
+                fail(rid, str(exc))
             # 连接可能已损坏：丢弃 session，下个请求重建。
+            try:
+                if resp is not None:
+                    resp.close()
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 if session is not None:
                     session.close()

@@ -85,7 +85,7 @@ export function errorFrame(error) {
 }
 
 export function parseUpstreamBody(text) {
-  const raw = String(text ?? "").trim()
+  const raw = String(text ?? "").trim().replace(/^\uFEFF/, "")
   const empty = { raw: "", type: "", status: 0, message: "", code: "", overrideCode: "", json: null }
   if (!raw) return empty
   if (!raw.startsWith("{") && !raw.startsWith("[")) return { ...empty, raw, message: raw.slice(0, 400) }
@@ -95,7 +95,9 @@ export function parseUpstreamBody(text) {
   } catch {
     return { ...empty, raw, message: raw.slice(0, 400) }
   }
-  if (!json || typeof json !== "object" || Array.isArray(json)) return { ...empty, raw }
+  // 上游偶尔回数组信封（[{type,...}]）：取第一个可用对象，避免类型丢失误判成 502。
+  if (Array.isArray(json)) json = json.find((item) => item && typeof item === "object") ?? null
+  if (!json || typeof json !== "object") return { ...empty, raw }
   const message =
     (typeof json.error === "string" && json.error) ||
     (typeof json.error?.message === "string" && json.error.message) ||

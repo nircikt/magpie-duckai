@@ -8,11 +8,18 @@ const CONTROL_MARKER =
 const EMPTY_ANSWER = "（Duck.ai 上游这次没有返回文本：可能是出口被风控或额度已用尽，换个代理线路或稍后重试）"
 
 export function stripMarkers(text) {
-  return String(text ?? "").replace(CONTROL_MARKER, "").trim()
+  // 只删控制标记，绝不 trim：上游按 token 分片，每帧首尾空格/换行是正文的一部分。
+  return String(text ?? "").replace(CONTROL_MARKER, "")
 }
 
 export async function* frames(source) {
   let buffer = ""
+  let dataLines = []
+  const takeEvent = () => {
+    const value = dataLines.join("\n")
+    dataLines = []
+    return value
+  }
   for await (const chunk of source ?? []) {
     buffer += String(chunk ?? "")
     for (;;) {
@@ -20,17 +27,26 @@ export async function* frames(source) {
       if (newline < 0) break
       const line = buffer.slice(0, newline)
       buffer = buffer.slice(newline + (buffer[newline] === "\r" ? 2 : 1))
-      const text = line.trim()
-      if (!text) continue
-      if (text.startsWith("data:")) yield text.slice(5).trim()
-      else if (/^(?:event|id|retry):/.test(text) || text.startsWith(":")) continue
-      else yield text
+      const trimmed = line.trim()
+      if (!trimmed) {
+        if (dataLines.length) yield takeEvent()
+        continue
+      }
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).replace(/^ /, ""))
+        continue
+      }
+      if (/^(?:event|id|retry):/.test(trimmed) || trimmed.startsWith(":")) continue
+      if (dataLines.length) yield takeEvent()
+      yield line
     }
   }
-  const tail = buffer.trim()
-  if (tail) {
-    if (tail.startsWith("data:")) yield tail.slice(5).trim()
-    else if (!/^(?:event|id|retry):/.test(tail) && !tail.startsWith(":")) yield tail
+  const tail = buffer.replace(/\r?\n$/, "")
+  if (dataLines.length) {
+    dataLines.push(tail)
+    yield takeEvent()
+  } else if (tail) {
+    yield tail
   }
 }
 
@@ -122,25 +138,28 @@ function textOf(body) {
 function parseJson(raw) {
   const text = String(raw ?? "").trim()
   if (!text.startsWith("{")) return null
-  try {
-    const value = JSON.parse(text)
-    return value && typeof value === "object" && !Array.isArray(value) ? value : null
-  } catch {
-    return null
+  for (const candidate of [text, text.replace(/\s*\n\s*/g, "")]) {
+    try {
+      const value = JSON.parse(candidate)
+      if (value && typeof value === "object" && !Array.isArray(value)) return value
+    } catch {
+      /* try next */
+    }
   }
+  return null
 }
 
 export function readFrame(raw) {
   const text = String(raw ?? "")
   if (!text.trim()) return { kind: "ignored" }
-  if (/\[DONE\]/.test(text)) {
-    const content = stripMarkers(text)
-    return content ? { kind: "text", text: content, terminal: true } : { kind: "terminal" }
-  }
+  // 先解析 JSON：正文里出现字面量 [DONE] 不能把整帧当控制帧（否则提前终止 + JSON 泄漏）。
   const body = parseJson(text)
   if (!body) {
     const content = stripMarkers(text)
-    if (!content) return { kind: "ignored" }
+    if (/\[DONE\]/.test(text)) {
+      return content.trim() ? { kind: "text", text: content, terminal: true } : { kind: "terminal" }
+    }
+    if (!content.trim()) return { kind: "ignored" }
     return { kind: "text", text: content }
   }
   const action = typeof body.action === "string" ? body.action : ""
@@ -265,7 +284,7 @@ export function completionOf({ id, model, created, content, reasoning, promptCha
   }
 }
 
-export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = false, onCancel }) {
+export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = false, onCancel, signal }) {
   const id = `chatcmpl-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`
   const created = Math.floor(Date.now() / 1000)
   const encoder = new TextEncoder()
@@ -318,6 +337,13 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
           if (read.terminal) break
         }
         if (closed) return
+        if (signal?.aborted) {
+          const reason = signal.reason
+          throw new ApiError(
+            reason && !/AbortError/i.test(String(reason?.name ?? "")) ? String(reason?.message ?? "等待上游超时") : "请求已被取消",
+            { status: reason?.name === "TimeoutError" ? 504 : 499, code: reason?.name === "TimeoutError" ? CODES.upstreamTimeout : CODES.invalidRequest },
+          )
+        }
         if (!sawText && !sentReasoning) {
           throw new ApiError(EMPTY_ANSWER, { status: 502, code: CODES.upstreamError })
         }
@@ -367,7 +393,7 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
   })
 }
 
-export async function collectFrames(source) {
+export async function collectFrames(source, { signal } = {}) {
   const chunks = []
   let reasoning = ""
   for await (const frame of withIdleWatchdog(frames(source))) {
@@ -380,11 +406,18 @@ export async function collectFrames(source) {
     }
     if (read.terminal) break
   }
+  if (signal?.aborted) {
+    const reason = signal.reason
+    throw new ApiError(
+      reason?.name === "TimeoutError" ? `等待上游超时：${reason?.message ?? ""}` : "请求已被取消",
+      { status: reason?.name === "TimeoutError" ? 504 : 499, code: reason?.name === "TimeoutError" ? CODES.upstreamTimeout : CODES.invalidRequest },
+    )
+  }
   const content = chunks.join("")
   return { content, reasoning: reasoning.trim(), empty: content.length === 0 }
 }
 
-export async function collectImages(source) {
+export async function collectImages(source, { signal } = {}) {
   const byId = new Map()
   const order = []
   let failure = ""
@@ -396,16 +429,24 @@ export async function collectImages(source) {
         failure = failure || image.error
         continue
       }
+      // partial-image 是生成中的半成品，不能当成功结果返回；只收 final。
+      if (image.kind !== "final") continue
       const key = image.id || "__single__"
       if (!byId.has(key)) order.push(key)
-      const previous = byId.get(key)
-      if (!previous || previous.kind !== "final") byId.set(key, image)
+      byId.set(key, image)
       continue
     }
     const read = readFrame(frame)
     if (read.kind === "error") throw errorFromFrame(read.payload)
     if (read.kind === "text") text += read.text
     if (read.terminal) break
+  }
+  if (signal?.aborted) {
+    const reason = signal.reason
+    throw new ApiError(
+      reason?.name === "TimeoutError" ? `等待上游超时：${reason?.message ?? ""}` : "请求已被取消",
+      { status: reason?.name === "TimeoutError" ? 504 : 499, code: reason?.name === "TimeoutError" ? CODES.upstreamTimeout : CODES.invalidRequest },
+    )
   }
   if (failure && byId.size === 0) {
     throw new ApiError(`上游图像生成失败：${failure}`, { status: 502, code: CODES.upstreamError })

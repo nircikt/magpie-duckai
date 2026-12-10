@@ -75,7 +75,12 @@ export function usageOf({ auth, status, plan, paidModelCount, freeModelCount }) 
     plan: plan ? plan.toUpperCase() : PROVIDER_NAME,
     user: auth?.label || undefined,
     ...(auth?.expires ? { until: auth.expires } : {}),
-    signIn: status?.ok ? "kept" : status?.code === "sign_in_required" ? "expired" : "kept",
+    // 403/读不到额度一律 kept：只有上游 401/403 + 明确 signInRequired 才算过期；
+    // 匿名账号的 WAF 403 不能写成 lapsed（宿主会误判整账号失效）。
+    signIn:
+      !status?.ok && status?.status === 401 && status?.code === "sign_in_required" && !auth?.anonymous
+        ? "expired"
+        : "kept",
     windows,
     ...(status?.ok ? {} : { error: status?.message || "读取上游状态失败" }),
   }

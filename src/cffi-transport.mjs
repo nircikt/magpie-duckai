@@ -6,6 +6,7 @@
 import { spawn } from "node:child_process"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { ApiError, CODES } from "./errors.mjs"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SCRIPT = path.join(HERE, "..", "bin", "transport.py")
@@ -147,6 +148,9 @@ function channelOf(stdout) {
       failure = error ?? new Error("transport aborted")
       flush()
     },
+    get failure() {
+      return failure
+    },
     get dead() {
       return ended || failure !== null
     },
@@ -197,9 +201,9 @@ class Worker {
     this.busy = false
   }
 
-  kill() {
+  kill(reason = new Error("worker killed")) {
     this.dead = true
-    this.channel?.abort(new Error("worker killed"))
+    this.channel?.abort(reason)
     try {
       this.proc?.kill()
     } catch {
@@ -244,15 +248,17 @@ class Worker {
 
   async runTask(task) {
     const { params, resolve, reject } = task
-    const { url, headers, body, timeoutMs = 180_000, impersonate = "chrome136", proxy, signal } = params
+    const { url, method = "POST", headers, body, timeoutMs = 180_000, impersonate = "chrome136", proxy, signal } = params
     let onAbort
     let totalTimer
     let idleTimer
+    let firstPullTimer
     let onData
     let procRef
     const cleanup = () => {
       clearTimeout(totalTimer)
       clearTimeout(idleTimer)
+      clearTimeout(firstPullTimer)
       if (signal && onAbort) signal.removeEventListener("abort", onAbort)
       if (procRef && onData) procRef.stdout?.off?.("data", onData)
     }
@@ -263,20 +269,34 @@ class Worker {
       const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
       const armIdle = () => {
         clearTimeout(idleTimer)
-        idleTimer = setTimeout(() => this.kill(), RAW_IDLE_MS)
+        idleTimer = setTimeout(
+          () => this.kill(new ApiError(`curl_cffi 传输空闲超时（${RAW_IDLE_MS}ms，没有收到任何响应字节）`, { status: 504, code: CODES.upstreamTimeout })),
+          RAW_IDLE_MS,
+        )
         idleTimer.unref?.()
       }
       onData = () => armIdle()
       procRef.stdout.on("data", onData)
-      onAbort = () => this.kill()
+      onAbort = () => {
+        const reason = signal.reason
+        this.kill(
+          new ApiError(
+            reason?.name === "TimeoutError" ? `等待上游超时：${reason?.message ?? ""}` : "请求已被取消",
+            { status: reason?.name === "TimeoutError" ? 504 : 499, code: reason?.name === "TimeoutError" ? CODES.upstreamTimeout : CODES.invalidRequest },
+          ),
+        )
+      }
       if (signal) signal.addEventListener("abort", onAbort, { once: true })
-      totalTimer = setTimeout(() => this.kill(), timeoutMs + 15_000)
-      totalTimer.unref?.()
+      const handshakeTimer = setTimeout(() => {
+        this.kill(new ApiError(`等待上游响应头超时（${timeoutMs}ms）`, { status: 504, code: CODES.upstreamTimeout }))
+      }, timeoutMs)
+      handshakeTimer.unref?.()
+      let totalTimer = handshakeTimer
       armIdle()
 
       await writeLine(
         procRef.stdin,
-        `${JSON.stringify({ id, url, headers, body, timeout: Math.ceil(timeoutMs / 1000), impersonate, proxy })}\n`,
+        `${JSON.stringify({ id, url, method, headers, body, timeout: Math.ceil(timeoutMs / 1000), impersonate, proxy })}\n`,
       )
       const { line, rest } = await readLine(this.channel)
       let meta
@@ -286,6 +306,9 @@ class Worker {
         throw new Error(`curl_cffi 传输层元数据行异常：${line.slice(0, 200)}`)
       }
       if (meta.error) throw new Error(`curl_cffi 传输失败：${meta.error}`)
+      // 握手完成：长流靠 idle watchdog + 外层 signal 控制，不再用固定总时长误杀连续输出。
+      clearTimeout(totalTimer)
+      totalTimer = undefined
 
       const channel = this.channel
       let pending = Buffer.from(rest)
@@ -300,6 +323,8 @@ class Worker {
       }
       const stream = new ReadableStream({
         async pull(controller) {
+          clearTimeout(firstPullTimer)
+          firstPullTimer = undefined
           for (;;) {
             const index = pending.indexOf(endMarker)
             if (index >= 0) {
@@ -316,6 +341,12 @@ class Worker {
             }
             const chunk = await channel.read()
             if (!chunk) {
+              if (channel.failure) {
+                if (pending.length > 0) controller.enqueue(new Uint8Array(pending))
+                controller.error(channel.failure)
+                finish()
+                return
+              }
               if (pending.length > 0) {
                 controller.enqueue(new Uint8Array(pending))
                 pending = Buffer.alloc(0)
@@ -335,6 +366,16 @@ class Worker {
           self.finishTask()
         },
       })
+
+      // 调用方拿到 Response 后一直不读 body 时，不能永久占住 busy；60s 后主动取消。
+      firstPullTimer = setTimeout(() => {
+        try {
+          stream.cancel().catch?.(() => {})
+        } catch {
+          /* ignore */
+        }
+      }, RAW_IDLE_MS)
+      firstPullTimer.unref?.()
 
       resolve({
         ok: meta.status >= 200 && meta.status < 300,
@@ -363,7 +404,7 @@ class Worker {
 
 const workers = new Map() // proxyKey -> Worker
 
-export async function cffiFetch({ url, headers, body, timeoutMs = 180_000, impersonate = "chrome136", proxy, signal } = {}) {
+export async function cffiFetch({ url, method = "POST", headers, body, timeoutMs = 180_000, impersonate = "chrome136", proxy, signal } = {}) {
   const argv = await resolvePython()
   if (!argv) {
     throw new Error(
@@ -379,7 +420,7 @@ export async function cffiFetch({ url, headers, body, timeoutMs = 180_000, imper
   }
   worker.argv = argv
   try {
-    return await worker.request({ url, headers, body, timeoutMs, impersonate, proxy: effProxy, signal })
+    return await worker.request({ url, method, headers, body, timeoutMs, impersonate, proxy: effProxy, signal })
   } catch (error) {
     if (/curl_cffi|ENOENT|spawn/i.test(String(error?.message ?? error))) resolved = null
     throw error
