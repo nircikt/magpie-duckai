@@ -20,6 +20,7 @@ import {
   catalogueStale,
   clampEffort,
   definitionFor,
+  FELL_BACK,
   modelTable,
   staticTable,
 } from "./src/models.mjs"
@@ -545,7 +546,10 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
       id: PROVIDER,
       async models(_provider, { auth } = {}) {
         await ensureCatalogue()
-        return modelsFor(auth)
+        const table = modelsFor(auth)
+        // 目录刷新失败（仍 stale）→ 标记兜底，宿主据此知道这不是真实 live 目录。
+        if (catalogueStale()) table[FELL_BACK] = true
+        return table
       },
     },
 

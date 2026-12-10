@@ -287,9 +287,17 @@ class Worker {
       }
       if (meta.error) throw new Error(`curl_cffi 传输失败：${meta.error}`)
 
+      const channel = this.channel
       let pending = Buffer.from(rest)
       const endMarker = Buffer.from(`\n__END_${meta.id ?? id}__\n`)
       const self = this
+      let finished = false
+      const finish = () => {
+        if (finished) return
+        finished = true
+        cleanup()
+        self.finishTask()
+      }
       const stream = new ReadableStream({
         async pull(controller) {
           for (;;) {
@@ -297,9 +305,8 @@ class Worker {
             if (index >= 0) {
               if (index > 0) controller.enqueue(new Uint8Array(pending.subarray(0, index)))
               pending = pending.subarray(index + endMarker.length)
-              cleanup()
               controller.close()
-              self.finishTask()
+              finish()
               return
             }
             const hold = Math.max(0, pending.length - (endMarker.length - 1))
@@ -307,21 +314,22 @@ class Worker {
               controller.enqueue(new Uint8Array(pending.subarray(0, hold)))
               pending = pending.subarray(hold)
             }
-            const chunk = await self.channel.read()
+            const chunk = await channel.read()
             if (!chunk) {
               if (pending.length > 0) {
                 controller.enqueue(new Uint8Array(pending))
                 pending = Buffer.alloc(0)
               }
-              cleanup()
               controller.close()
-              self.finishTask()
+              finish()
               return
             }
             pending = Buffer.concat([pending, chunk])
           }
         },
         cancel() {
+          if (finished) return
+          finished = true
           cleanup()
           self.kill()
           self.finishTask()

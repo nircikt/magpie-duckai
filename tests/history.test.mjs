@@ -116,6 +116,12 @@ test("长对话每条消息都不超过单条上限（多条而非压平）", ()
   assert.ok(characters > 19_000, "总上下文应能超过单条上限")
 })
 
+test("assistant 前缀追加后仍不超过单条上限", () => {
+  const { history } = buildHistory([{ role: "assistant", content: "字".repeat(19_000) }])
+  const len = history[0].content[0].text.length
+  assert.ok(len <= 19_000, `前缀追加后 len=${len} 超过 19000`)
+})
+
 test("超预算时丢最早的轮次", () => {
   const messages = Array.from({ length: 20 }, (_, index) => ({ role: index % 2 ? "assistant" : "user", content: "x".repeat(500) }))
   const { history } = buildHistory(messages, { budget: 2_000, maxMessage: 1_000 })

@@ -137,7 +137,8 @@ export function toUpstream(parts) {
   return list.map((part) => {
     const text = String(part.text).trim()
     const finalText = part.role === "assistant" ? `助手：${text}` : text
-    return { role: "user", content: [{ type: "text", text: finalText }] }
+    // 前缀在裁剪之后追加，可能把单条推过上游上限；这里再夹一次保证 ≤19000。
+    return { role: "user", content: [{ type: "text", text: clipText(finalText, MAX_MESSAGE_CHARS) }] }
   })
 }
 

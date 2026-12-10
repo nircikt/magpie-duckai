@@ -34,8 +34,9 @@ export async function* frames(source) {
   }
 }
 
-// 应用层空闲看门狗：只认真实数据帧续期，[PING] keepalive 不续期。
-// 上游首字节后长时间静默（只有 keepalive 或完全无帧）→ 504，而不是挂到总时长上限。
+// 应用层空闲看门狗：只认真实数据帧续期，[PING]/控制标记 keepalive 不续期。
+// 上游首字节后长时间只有 keepalive 或完全无真实帧 → 504，而不是挂到总时长上限。
+const KEEPALIVE_FRAME = /^\s*\[(?:PING|DONE|LIMIT_CONVERSATION|CHAT_TITLE|FIXED_COST_WINDOW_USAGE|SUMMARY_REFRESH_HINT)\]/
 export async function* withIdleWatchdog(source, { idleMs = 120_000 } = {}) {
   const iterator = source[Symbol.asyncIterator]()
   let timer
@@ -49,10 +50,9 @@ export async function* withIdleWatchdog(source, { idleMs = 120_000 } = {}) {
     }, idleMs)
     timer.unref?.()
   }
+  arm()
   try {
     for (;;) {
-      expired = false
-      arm()
       const result = await new Promise((resolve, reject) => {
         wake = () => resolve(null)
         iterator.next().then(resolve, reject)
@@ -64,6 +64,10 @@ export async function* withIdleWatchdog(source, { idleMs = 120_000 } = {}) {
         })
       }
       if (!result || result.done) break
+      // 只有真实数据帧才续期；keepalive 不重置计时，持续 PING 无正文也会超时。
+      // 兼容 frames() 已剥 data: 的载荷与原始 SSE 行两种形态。
+      const payload = String(result.value ?? "").replace(/^data:\s*/, "")
+      if (!KEEPALIVE_FRAME.test(payload)) arm()
       yield result.value
     }
   } finally {

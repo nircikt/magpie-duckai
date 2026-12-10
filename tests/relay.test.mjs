@@ -114,3 +114,20 @@ test("空闲看门狗：真实帧续期不超时", async () => {
   for await (const frame of withIdleWatchdog(realFrames(), { idleMs: 60 })) out.push(frame)
   assert.equal(out.length, 2)
 })
+
+test("空闲看门狗：持续 PING 无真实帧也会超时（keepalive 不续期）", async () => {
+  async function* pingForever() {
+    for (let i = 0; i < 12; i++) {
+      yield "data: [PING]\n\n"
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+  }
+  await assert.rejects(
+    async () => {
+      for await (const _frame of withIdleWatchdog(pingForever(), { idleMs: 40 })) {
+        /* drain */
+      }
+    },
+    /空闲超时/,
+  )
+})

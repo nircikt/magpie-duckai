@@ -1,3 +1,12 @@
+# 1.1.1
+
+二次自检修复（56 单测全绿 + live 复验）：
+
+- **看门狗 keepalive 误续期**：原实现每帧都重置计时，持续 [PING] 无正文永远不会超时；改为只有真实数据帧续期（兼容剥 data: 与原始 SSE 两种形态），keepalive-only 流正确 504。
+- **assistant 前缀越界**：「助手：」前缀在裁剪后追加可能把单条推过 19000；toUpstream 末尾再夹一次保证 ≤19000。
+- **传输 worker 加固**：流读取改用局部 channel 引用（避免 kill 后 null 引用）；加 finished 守卫，防止迟到的 cancel 误杀正在服务下一请求的 worker。
+- **fellBack 真实接线**：provider.models 在目录刷新失败（仍 stale）时给返回表打 `Symbol.for("magpie.fellBack")`，宿主可识别兜底目录。
+
 # 1.1.0
 
 全面自检修复（实测验证，54 单测全绿 + live 五项通过）：
