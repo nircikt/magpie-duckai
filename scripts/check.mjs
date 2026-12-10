@@ -38,6 +38,21 @@ const candidates =
 const configured = String(process.env.DUCKAI_PYTHON ?? "").trim()
 if (configured) candidates.unshift([configured])
 
+// 也读 magpie plugins.json 里 duckai 的 options.python（宿主实际用的解释器），
+// 避免 standalone 体检因 PATH 无 python 而假阴性。
+try {
+  const { readFileSync } = await import("node:fs")
+  const { homedir } = await import("node:os")
+  const pluginsPath = path.join(homedir(), ".config", "magpie", "plugins.json")
+  const plugins = JSON.parse(readFileSync(pluginsPath, "utf8"))
+  const list = Array.isArray(plugins?.plugins) ? plugins.plugins : []
+  const entry = list.find((p) => String(p?.spec ?? "").includes("duckai"))
+  const optPython = String(entry?.options?.python ?? "").trim()
+  if (optPython) candidates.unshift([optPython])
+} catch {
+  /* 没有 magpie 配置就跳过 */
+}
+
 let pythonFound = null
 for (const argv of candidates) {
   try {

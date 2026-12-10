@@ -20,10 +20,26 @@ const CATALOGUE = {
   ],
 }
 
-test("静态表只给出匿名模型", () => {
+test("静态表给出匿名模型 + 生图模型", () => {
   const table = staticTable()
-  assert.equal(Object.keys(table).length, 6)
+  assert.equal(Object.keys(table).length, 7)
   assert.ok(table["gpt-6-luna"].free)
+  assert.ok(table["gpt-image-2-5"])
+  assert.equal(table["gpt-image-2-5"].capabilities.output.image, true)
+  assert.equal(table["gpt-image-2-5"].capabilities.output.text, false)
+})
+
+test("模型声明五模态布尔与能力（不静默失效）", () => {
+  const model = staticTable()["gpt-6-luna"]
+  assert.deepEqual(model.capabilities.input, { text: true, image: false, audio: false, video: false, pdf: false })
+  assert.equal(model.capabilities.output.text, true)
+  assert.equal(model.toolcall, false)
+  assert.equal(model.tool_call, false)
+  assert.equal(model.attachment, false)
+  assert.deepEqual(model.modalities.input, ["text"])
+  assert.ok(model.api.id === "gpt-6-luna")
+  assert.ok(model.variants.low.reasoningEffort === "low")
+  assert.ok(model.limit.context >= 20000)
 })
 
 test("订阅档位映射到付费模型", () => {
@@ -36,7 +52,7 @@ test("live 目录过滤掉没有权限的付费模型", () => {
   resetCatalogue()
   assert.equal(adoptCatalogue(CATALOGUE), true)
   const anon = modelTable({ paidIds: [] })
-  assert.deepEqual(Object.keys(anon), ["gpt-6-luna"])
+  assert.deepEqual(Object.keys(anon).sort(), ["gpt-6-luna", "gpt-image-2-5"])
   const pro = modelTable({ paidIds: paidIdsFor(["pro"]) })
   assert.ok(pro["gpt-6.2-sol"])
   assert.equal(pro["gpt-6.1-terra"].free, undefined)
@@ -61,5 +77,5 @@ test("reasoning 档位夹到模型支持的集合", () => {
 test("目录为空时回退静态表", () => {
   resetCatalogue()
   assert.equal(adoptCatalogue({ models: [] }), false)
-  assert.equal(Object.keys(modelTable({ paidIds: [] })).length, 6)
+  assert.equal(Object.keys(modelTable({ paidIds: [] })).length, 7)
 })

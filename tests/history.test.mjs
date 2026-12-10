@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { buildHistory, clipText, flattenToUser, foldSystem, mergeAdjacent, textOfContent } from "../src/history.mjs"
+import { buildHistory, clipText, toUpstream, foldSystem, mergeAdjacent, textOfContent } from "../src/history.mjs"
 
 test("system 折进第一条 user", () => {
   const parts = foldSystem([
@@ -71,18 +71,17 @@ test("clipText 保留头尾", () => {
   assert.match(clipped, /中间省略/)
 })
 
-test("多轮历史压平成一条 user，保留角色边界", () => {
+test("多轮历史保留多条 user，assistant 转前缀（不压平）", () => {
   const { history } = buildHistory([
     { role: "user", content: "你好" },
     { role: "assistant", content: "你好，请说" },
     { role: "user", content: "只回复OK" },
   ])
-  assert.equal(history.length, 1)
-  assert.equal(history[0].role, "user")
-  const text = history[0].content[0].text
-  assert.match(text, /用户：你好/)
-  assert.match(text, /助手：你好，请说/)
-  assert.match(text, /用户：只回复OK/)
+  assert.equal(history.length, 3)
+  assert.ok(history.every((m) => m.role === "user"))
+  assert.equal(history[0].content[0].text, "你好")
+  assert.match(history[1].content[0].text, /助手：你好，请说/)
+  assert.equal(history[2].content[0].text, "只回复OK")
 })
 
 test("单条 user 保持原样，不加标记", () => {
@@ -90,7 +89,7 @@ test("单条 user 保持原样，不加标记", () => {
   assert.equal(history[0].content[0].text, "你好")
 })
 
-test("只有 assistant 的历史压平成助手上下文", () => {
+test("只有 assistant 的历史转成带前缀的 user", () => {
   const { history } = buildHistory([
     { role: "assistant", content: "先前的回答" },
   ])
@@ -99,8 +98,22 @@ test("只有 assistant 的历史压平成助手上下文", () => {
   assert.match(history[0].content[0].text, /助手：先前的回答/)
 })
 
-test("flattenToUser 处理空输入", () => {
-  assert.deepEqual(flattenToUser([]).history, [])
+test("toUpstream 处理空输入", () => {
+  assert.deepEqual(toUpstream([]), [])
+})
+
+test("长对话每条消息都不超过单条上限（多条而非压平）", () => {
+  const messages = Array.from({ length: 12 }, (_, index) => ({
+    role: index % 2 ? "assistant" : "user",
+    content: "字".repeat(2500),
+  }))
+  const { history, characters } = buildHistory(messages)
+  assert.ok(history.length > 1, "应保留多条消息")
+  for (const message of history) {
+    const len = message.content.reduce((sum, part) => sum + part.text.length, 0)
+    assert.ok(len <= 19_000, `单条 ${len} 超过上游 19000 上限`)
+  }
+  assert.ok(characters > 19_000, "总上下文应能超过单条上限")
 })
 
 test("超预算时丢最早的轮次", () => {

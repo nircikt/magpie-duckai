@@ -34,6 +34,48 @@ export async function* frames(source) {
   }
 }
 
+// 应用层空闲看门狗：只认真实数据帧续期，[PING] keepalive 不续期。
+// 上游首字节后长时间静默（只有 keepalive 或完全无帧）→ 504，而不是挂到总时长上限。
+export async function* withIdleWatchdog(source, { idleMs = 120_000 } = {}) {
+  const iterator = source[Symbol.asyncIterator]()
+  let timer
+  let wake
+  let expired = false
+  const arm = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      expired = true
+      wake?.()
+    }, idleMs)
+    timer.unref?.()
+  }
+  try {
+    for (;;) {
+      expired = false
+      arm()
+      const result = await new Promise((resolve, reject) => {
+        wake = () => resolve(null)
+        iterator.next().then(resolve, reject)
+      })
+      if (expired) {
+        throw new ApiError("上游流空闲超时：长时间没有真实数据帧（出口可能被风控或连接挂死）", {
+          status: 504,
+          code: CODES.upstreamTimeout,
+        })
+      }
+      if (!result || result.done) break
+      yield result.value
+    }
+  } finally {
+    clearTimeout(timer)
+    try {
+      iterator.return?.()
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 function partsText(parts) {
   const out = []
   for (const part of parts) {
@@ -260,7 +302,7 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
       }
 
       try {
-        for await (const frame of frames(source)) {
+        for await (const frame of withIdleWatchdog(frames(source))) {
           if (closed) return
           const read = readFrame(frame)
           if (read.kind === "error") throw errorFromFrame(read.payload)
@@ -272,7 +314,9 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
           if (read.terminal) break
         }
         if (closed) return
-        if (!sawText && !sentReasoning) sendText(EMPTY_ANSWER)
+        if (!sawText && !sentReasoning) {
+          throw new ApiError(EMPTY_ANSWER, { status: 502, code: CODES.upstreamError })
+        }
         sendRole()
         push(chunkOf({ id, model, created, delta: {}, finishReason: "stop" }))
         if (includeUsage) {
@@ -322,7 +366,7 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
 export async function collectFrames(source) {
   const chunks = []
   let reasoning = ""
-  for await (const frame of frames(source)) {
+  for await (const frame of withIdleWatchdog(frames(source))) {
     const read = readFrame(frame)
     if (read.kind === "error") throw errorFromFrame(read.payload)
     if (read.kind === "reasoning") reasoning += read.reasoning
@@ -341,7 +385,7 @@ export async function collectImages(source) {
   const order = []
   let failure = ""
   let text = ""
-  for await (const frame of frames(source)) {
+  for await (const frame of withIdleWatchdog(frames(source))) {
     const image = readImageFrame(frame)
     if (image) {
       if (image.kind === "error") {

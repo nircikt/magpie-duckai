@@ -30,8 +30,17 @@ test("登录方式有匿名与订阅两条", async () => {
   const challenge = await anonMethod.authorize()
   const result = await challenge.callback()
   assert.equal(result.type, "success")
-  assert.equal(result.access, "anonymous")
+  assert.equal(result.key, "anonymous")
+  assert.equal(result.access, undefined)
   assert.equal(result.expires, 0)
+})
+
+test("旧账号 access 形状仍可读（key 优先兼容）", async () => {
+  const { accessOf, isAnonymous, statusOfAuth } = await import("../src/auth.mjs")
+  assert.equal(accessOf({ access: "anonymous" }), "anonymous")
+  assert.equal(accessOf({ key: "k", access: "old" }), "k")
+  assert.equal(isAnonymous({ access: "anonymous" }), true)
+  assert.equal(statusOfAuth({ key: "anonymous" }).anonymous, true)
 })
 
 test("订阅登录拒绝无效 token", async () => {

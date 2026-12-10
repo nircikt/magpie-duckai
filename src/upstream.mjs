@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto"
 import {
   CHAT_PATH,
   CHAT_TIMEOUT_MS,
+  MINIMUM_GAP_MS,
   MODELS_PATH,
   QUACK_TOKEN_URL,
   STATUS_PATH,
@@ -11,10 +12,13 @@ import {
   UA,
 } from "./context.mjs"
 import { ApiError, CODES, apiErrorFromUpstream, classifyUpstream, parseUpstreamBody } from "./errors.mjs"
-import { cffiFetch } from "./cffi-transport.mjs"
+import { cffiFetch, effectiveProxy } from "./cffi-transport.mjs"
 
 let challengePromise = null
-let challengeManager = null
+// 挑战链按出口隔离：不同代理出口/IP 的挑战不能混用（A 出口解的挑战被 B 出口消费会 418）。
+// key = baseUrl | userAgent | effectiveProxy。同出口的多账号共享一条滚动链（正确）。
+const challengeManagers = new Map()
+let lastChatAt = 0
 
 async function challengeModule() {
   challengePromise ??= import("./challenge.mjs").catch((error) => {
@@ -27,26 +31,29 @@ async function challengeModule() {
   return challengePromise
 }
 
-export async function challengeManagerFor({ userAgent = UA, fetchImpl = fetch } = {}) {
-  if (challengeManager) return challengeManager
+export async function challengeManagerFor({ userAgent = UA, fetchImpl = fetch, baseUrl = "https://duck.ai" } = {}) {
+  const key = `${baseUrl}|${userAgent}|${effectiveProxy()}`
+  const existing = challengeManagers.get(key)
+  if (existing) return existing
   const module = await challengeModule()
-  challengeManager = new module.ChallengeManager({
-    baseUrl: "https://duck.ai",
+  const manager = new module.ChallengeManager({
+    baseUrl,
     userAgent,
     fetchImpl,
     logger: { debug: () => {}, warn: () => {} },
   })
-  return challengeManager
+  challengeManagers.set(key, manager)
+  return manager
 }
 
 export function invalidateChallenge(reason = "reset") {
-  challengeManager?.invalidate(reason).catch(() => {})
+  for (const manager of challengeManagers.values()) manager.invalidate(reason).catch(() => {})
 }
 
 export async function disposeChallenge() {
-  const manager = challengeManager
-  challengeManager = null
-  await manager?.dispose?.().catch?.(() => {})
+  const managers = [...challengeManagers.values()]
+  challengeManagers.clear()
+  await Promise.all(managers.map((m) => m.dispose?.().catch?.(() => {})))
 }
 
 export function buildChatBody({ history, model, reasoningEffort = "", webSearch = false, image = false }) {
@@ -85,12 +92,13 @@ function isStream(response) {
   return String(response.headers?.get?.("content-type") ?? "").toLowerCase().includes("text/event-stream")
 }
 
-async function sendChat({ chatBase, headers, body, timeoutMs }) {
+async function sendChat({ chatBase, headers, body, timeoutMs, signal }) {
   const response = await cffiFetch({
     url: `${String(chatBase).replace(/\/+$/, "")}${CHAT_PATH}`,
     headers,
     body: JSON.stringify(body),
     timeoutMs,
+    signal,
   })
   return response
 }
@@ -107,27 +115,35 @@ export async function openChatStream({
   chatBase = "https://duck.ai",
   fetchImpl = fetch,
   timeoutMs = CHAT_TIMEOUT_MS,
+  signal,
 } = {}) {
-  const manager = await challengeManagerFor({ userAgent, fetchImpl })
+  const manager = await challengeManagerFor({ userAgent, fetchImpl, baseUrl: chatBase })
   const body = buildChatBody({ history, model, reasoningEffort, webSearch, image })
 
   let lastFailure = null
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (signal?.aborted) throw new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
+    // 最小请求间隔：降低突发触发出口风控（418 ERR_BN_LIMIT）的概率。
+    const gap = MINIMUM_GAP_MS - (Date.now() - lastChatAt)
+    if (gap > 0) await new Promise((resolve) => setTimeout(resolve, gap))
     const lease = await manager.acquire({ reason: `chat:${model}` })
     // 第 3 次尝试是降级形态：去掉 reasoningEffort 与联网开关，只发最朴素的对话体。
     const attemptBody =
       attempt < 2 ? body : buildChatBody({ history, model, reasoningEffort: "", webSearch: false, image: false })
     let response
     try {
+      lastChatAt = Date.now()
       response = await sendChat({
         chatBase,
         headers: buildChatHeaders({ authorization, userAgent, challengeHeader: lease.header }),
         body: attemptBody,
         timeoutMs,
+        signal,
       })
       lease.commit(response.headers)
     } catch (error) {
       lease.release()
+      if (signal?.aborted) throw new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
       throw new ApiError(`连不上 Duck.ai 上游：${String(error?.message ?? error).slice(0, 200)}`, {
         status: 503,
         code: CODES.upstreamUnavailable,

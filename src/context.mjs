@@ -4,7 +4,6 @@ export const PROVIDER = "duckai"
 export const PROVIDER_NAME = "Duck.ai"
 export const PROVIDER_WEBSITE = "https://duck.ai"
 
-export const API_BASE = "https://duckduckgo.com"
 export const CHAT_BASE = "https://duck.ai"
 
 export const MODELS_PATH = "/duckchat/v1/models"
@@ -28,11 +27,16 @@ export const STATUS_TIMEOUT_MS = 8_000
 export const CATALOGUE_TIMEOUT_MS = 6_000
 export const CATALOGUE_STALE_MS = 600_000
 
-// 上游按字符计：19,000 过 / 19,600 拒。
+// 上游按字符计：19,000 过 / 19,600 拒（实测 25000→400 ERR_INPUT_LIMIT，18000→200）。
+// 这是「单条消息」上限；上游接受多条独立 user 消息（实测多条 user→200 且答案正确），
+// 因此总上下文预算按多条累加，不再压平成单条。
 export const MAX_MESSAGE_CHARS = 19_000
 export const CONTEXT_BUDGET_CHARS = 60_000
 export const OUTPUT_TOKENS = 4_096
 export const CHARS_PER_TOKEN = 3
+// 通道有效上下文（总预算 / 每 token 字符数）；上游 /models 不报模型原生窗口，
+// 这里声明的是本通道实际能送进去的上限，避免填模型印象值导致 agent 提前压缩。
+export const CONTEXT_TOKENS = Math.floor(CONTEXT_BUDGET_CHARS / CHARS_PER_TOKEN)
 
 export const MINIMUM_GAP_MS = 1_500
 export const RATE_LIMIT_BASE_MS = 60_000
@@ -41,6 +45,18 @@ export const RATE_LIMIT_CAP_MS = 1_800_000
 export const IMAGE_TURN_MODEL = "gpt-6-luna"
 export const IMAGE_MODEL_ID = "gpt-image-2-5"
 export const IMAGE_MODEL_NAME = "GPT Image 2.5"
+
+// 生图模型目录条目：output.image=true 让 magpie 生图 UI 能选到它（走 /images/generations，
+// provider 路线不受 tools 55s 限制）。它不是对话模型，relayChat 会引导到生图端点。
+export const IMAGE_MODEL_DEF = Object.freeze({
+  id: IMAGE_MODEL_ID,
+  name: IMAGE_MODEL_NAME,
+  tier: "free",
+  vision: false,
+  efforts: [],
+  webSearch: false,
+  image: true,
+})
 
 // 免费（匿名可用）模型；live 目录会覆盖这里的名字与能力。
 export const FREE_MODELS = Object.freeze([
@@ -55,7 +71,7 @@ export const FREE_MODELS = Object.freeze([
 // 订阅模型：plus 档两个，pro 档再加两个。
 export const PAID_MODELS = Object.freeze([
   { id: "gpt-6.1-terra", name: "GPT-6.1 Terra", tier: "plus", vision: true, efforts: ["none", "low", "medium"], webSearch: true },
-  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", tier: "plus", vision: true, efforts: ["none", "low", "medium"], webSearch: true },
+  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", tier: "plus", vision: true, efforts: ["none", "low"], webSearch: true },
   { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", tier: "pro", vision: true, efforts: ["none", "low", "medium"], webSearch: true },
   { id: "claude-opus-5-5", name: "Claude Opus 5.5", tier: "pro", vision: true, efforts: ["none", "low", "medium"], webSearch: true },
 ])

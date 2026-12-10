@@ -1,3 +1,19 @@
+# 1.1.0
+
+全面自检修复（实测验证，54 单测全绿 + live 五项通过）：
+
+- **P0 上下文回归**：去掉「压平成单条 user」。上游只拒 assistant role、接受多条独立 user（实测多条 user→200 且答案正确）；现在 assistant 轮转成带「助手：」前缀的 user、保留多条结构，单条 ≤19000 字符、总预算恢复 60000。修复多轮超 ~19k 字符必 400 ERR_INPUT_LIMIT（实测 30037 ��符 / 13 条消息→200）。`limit.context` 改声明通道有效上下文 20000 token。
+- **P0 凭据形状（BUG#3）**：登录/续期成功项改顶层 `key`（原 `access` 落库为 `type:"oauth"` 导致密钥卡片无「移除」入口）；读取层 `key ?? access` 兼容旧账号。
+- **P1 流式空回答**：不再推 200 占位正文，改推错误帧（502），与非流式一致。
+- **P1 额度耗尽 429**：硬耗尽类（ERR_CONVERSATION/USER/ACCOUNT/IMAGE_GENERATION_LIMIT）错误体含「余额不足 / credits exhausted」让网关 fail-fast 换号，不再指数重试挂死 30–50s；软限流保留可重试语义。
+- **P1 取消贯通**：AbortSignal 传入 openChatStream/cffiFetch，握手与流式阶段取消即断（实测 abort→499 / 19ms）；生图路径同样支持。
+- **P1 空闲看门狗**：传输层原始字节空闲 60s 断开 + 应用层真实数据帧空闲 120s 超时（[PING] keepalive 不续期）。
+- **效率（实测每请求省 ~0.9–3.4s）**：curl_cffi 改持久 worker + 进程内 Session 连接复用，省掉每请求进程冷启动 + import + TLS 重新握手（实测首请求 4868ms→复用 1450ms）；python 探测改异步 + 永久缓存，不再 spawnSync 阻塞宿主事件循环、不再每 60s 重探。
+- **P1 挑战链隔离**：挑战 manager 按 baseUrl|UA|出口代理 隔离，不同出口不混用挑战（多账号多代理场景）。
+- **功能/契约**：模型声明补全五模态布尔 + capabilities/modalities + api + variants（思考档）+ toolcall 正确拼写；生图模型 gpt-image-2-5 进目录（output.image=true，magpie 生图 UI 可选）；动态目录失败标记 `magpie.fellBack`；静态表与 live 同步（claude-sonnet-5-5 去 medium）。
+- **看图/PDF 诚实声明**：上游模型虽支持上传，但 inline base64 五种形状实测均被上游 400 拒、无独立上传端点，本通道未实现转发，故声明 input.image/pdf=false、attachment=false，并撤掉 README 的「看图 ✅」虚假宣称。
+- **P2**：`npm test` 修复（Node 24 下 `node --test tests/` 报 MODULE_NOT_FOUND，改 glob）；publish CI 发布前跑测试；`closeTransport` 真实导出（dispose 不再 no-op）；最小请求间隔 1.5s 降低突发风控。
+
 # 1.0.3
 
 - 空回答不再返回 200 占位文本：非流式改为 502 明确报错（出口风控/额度用尽），流式占位文案也说明原因。

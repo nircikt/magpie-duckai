@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { collectFrames, collectImages, frames, readFrame, readImageFrame, stripMarkers } from "../src/relay.mjs"
+import { collectFrames, collectImages, frames, readFrame, readImageFrame, stripMarkers, streamToOpenAI, withIdleWatchdog } from "../src/relay.mjs"
 
 async function* source(chunks) {
   for (const chunk of chunks) yield chunk
@@ -32,7 +32,12 @@ test("文本帧累积成完整回答（含 reasoning）", async () => {
 
 test("错误帧抛出上游错误", async () => {
   const raw = sse({ action: "error", status: 429, type: "ERR_USER_LIMIT", message: "limit" })
-  await assert.rejects(() => collectFrames(source([raw])), /额度已经用完/)
+  await assert.rejects(() => collectFrames(source([raw])), /额度已耗尽/)
+})
+
+test("硬耗尽 429 含 brokeWords 让网关 fail-fast", async () => {
+  const raw = sse({ action: "error", status: 429, type: "ERR_CONVERSATION_LIMIT", message: "daily cap" })
+  await assert.rejects(() => collectFrames(source([raw])), /余额不足|credits exhausted/)
 })
 
 test("图像帧识别 success 的 b64Image", () => {
@@ -67,4 +72,45 @@ test("readFrame 区分角色", () => {
   assert.equal(readFrame(JSON.stringify({ role: "user", message: "x" })).kind, "ignored")
   assert.equal(readFrame(JSON.stringify({ role: "assistant", message: "x" })).kind, "text")
   assert.equal(readFrame(JSON.stringify({ role: "assistant", reasoning: "r" })).kind, "reasoning")
+})
+
+test("流式空回答推错误帧而非 200 占位正文", async () => {
+  const stream = streamToOpenAI({ source: source(["data: [DONE]\n\n"]), model: "gpt-6-luna" })
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let text = ""
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    text += decoder.decode(value, { stream: true })
+  }
+  assert.match(text, /"status":502/)
+  assert.doesNotMatch(text, /"content":"（Duck\.ai/)
+})
+
+test("空闲看门狗：只有 keepalive 无真实帧会超时", async () => {
+  async function* keepaliveOnly() {
+    yield "data: [PING]\n\n"
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    yield "data: [PING]\n\n"
+  }
+  await assert.rejects(
+    async () => {
+      for await (const _frame of withIdleWatchdog(keepaliveOnly(), { idleMs: 30 })) {
+        /* drain */
+      }
+    },
+    /空闲超时/,
+  )
+})
+
+test("空闲看门狗：真实帧续期不超时", async () => {
+  async function* realFrames() {
+    yield 'data: {"role":"assistant","message":"a"}\n\n'
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    yield 'data: {"role":"assistant","message":"b"}\n\n'
+  }
+  const out = []
+  for await (const frame of withIdleWatchdog(realFrames(), { idleMs: 60 })) out.push(frame)
+  assert.equal(out.length, 2)
 })

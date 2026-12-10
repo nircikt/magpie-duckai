@@ -25,7 +25,7 @@ import {
 } from "./src/models.mjs"
 import { buildHistory } from "./src/history.mjs"
 import { imageHistoryOf, imageResponseBody, readImageRequest } from "./src/images.mjs"
-import { accountLabelOf, subscriptionMeta, subscriptionValid, statusOfAuth } from "./src/auth.mjs"
+import { accountLabelOf, accessOf, subscriptionMeta, subscriptionValid, statusOfAuth } from "./src/auth.mjs"
 import { openChatStream, readStatus, refreshSubscriptionToken } from "./src/upstream.mjs"
 import { collectFrames, collectImages, completionOf, sseResponse, streamToOpenAI } from "./src/relay.mjs"
 import { checkinOf } from "./src/checkin.mjs"
@@ -145,10 +145,11 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         model: definition.id,
         reasoningEffort: effort,
         webSearch,
-        authorization: info.anonymous ? undefined : String(auth?.access ?? ""),
+        authorization: info.anonymous ? undefined : accessOf(auth),
         chatBase,
         fetchImpl,
         timeoutMs: CHAT_TIMEOUT_MS,
+        signal,
       })
     } catch (error) {
       const mapped = asApiError(error)
@@ -168,15 +169,18 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
 
     const reader = upstream.body?.getReader?.() ?? null
     let closed = false
+    const onAbort = () => cancelUpstream()
     const cancelUpstream = () => {
       if (closed) return
       closed = true
+      if (signal) signal.removeEventListener("abort", onAbort)
       try {
         reader?.cancel?.()
       } catch {
         /* ignore */
       }
     }
+    if (signal) signal.addEventListener("abort", onAbort, { once: true })
 
     const modelLabel = String(rawModel ?? definition.id)
     if (wantsStream) {
@@ -251,7 +255,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
     }
   }
 
-  const relayImage = async ({ body, auth }) => {
+  const relayImage = async ({ body, auth, signal }) => {
     let request
     try {
       request = readImageRequest(body)
@@ -266,24 +270,42 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         model: IMAGE_TURN_MODEL,
         image: true,
         reasoningEffort: "none",
-        authorization: info.anonymous ? undefined : String(auth?.access ?? ""),
+        authorization: info.anonymous ? undefined : accessOf(auth),
         chatBase,
         fetchImpl,
         timeoutMs: CHAT_TIMEOUT_MS,
+        signal,
       })
+      const reader = upstream.body?.getReader?.() ?? null
+      let closed = false
+      const onAbort = () => cancelUpstream()
+      const cancelUpstream = () => {
+        if (closed) return
+        closed = true
+        if (signal) signal.removeEventListener("abort", onAbort)
+        try {
+          reader?.cancel?.()
+        } catch {
+          /* ignore */
+        }
+      }
+      if (signal) signal.addEventListener("abort", onAbort, { once: true })
       const collected = await collectImages(
         (async function* () {
-          const reader = upstream.body?.getReader?.() ?? null
           if (!reader) return
           const decoder = new TextDecoder()
-          for (;;) {
-            const { value, done } = await reader.read()
-            if (done) break
-            const text = decoder.decode(value, { stream: true })
-            if (text) yield text
+          try {
+            for (;;) {
+              const { value, done } = await reader.read()
+              if (done) break
+              const text = decoder.decode(value, { stream: true })
+              if (text) yield text
+            }
+            const tail = decoder.decode()
+            if (tail) yield tail
+          } finally {
+            cancelUpstream()
           }
-          const tail = decoder.decode()
-          if (tail) yield tail
         })(),
       )
       if (collected.images.length === 0) {
@@ -338,7 +360,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
               async callback() {
                 return {
                   type: "success",
-                  access: ANON_ACCESS,
+                  key: ANON_ACCESS,
                   refresh: "",
                   expires: NO_EXPIRY,
                   accountId: `${ANON_LABEL} ${randomUUID().slice(0, 4).toUpperCase()}`,
@@ -379,7 +401,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
               async callback() {
                 return {
                   type: "success",
-                  access: token,
+                  key: token,
                   refresh: String(inputs.refreshCookie ?? "").trim(),
                   expires: meta.expires,
                   accountId: meta.accountId,
@@ -396,14 +418,15 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         const cookie = String(auth?.refresh ?? "").trim()
         if (!cookie) return undefined
         const refreshed = await refreshSubscriptionToken(cookie, { fetchImpl })
-        return { access: refreshed.access, expires: refreshed.expires }
+        // 合并回宿主：升级为顶层 key（BUG#3），旧 access 由读取层 key??access 兼容。
+        return { key: refreshed.access, expires: refreshed.expires }
       },
 
       async usage(getAuth) {
         const auth = await activeAuth(getAuth)
         const info = statusOf(auth)
         const status = await readStatus({
-          authorization: info.anonymous ? undefined : String(auth?.access ?? ""),
+          authorization: info.anonymous ? undefined : accessOf(auth),
           chatBase,
         }).catch((error) => ({ ok: false, status: 503, message: String(error?.message ?? error) }))
 
@@ -426,7 +449,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         const auth = await activeAuth(getAuth)
         const info = statusOf(auth)
         const status = await readStatus({
-          authorization: info.anonymous ? undefined : String(auth?.access ?? ""),
+          authorization: info.anonymous ? undefined : accessOf(auth),
           chatBase,
         }).catch((error) => ({ ok: false, status: 503, message: String(error?.message ?? error) }))
         return checkinOf({ auth, status })

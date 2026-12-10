@@ -48,23 +48,28 @@ export function paidIdsOf(meta) {
   return paidIdsFor(meta?.entitlements ?? [])
 }
 
+// 凭据读取：新账号落库为顶层 key（BUG#3 铁律），旧账号可能仍是 access；key 优先。
+export function accessOf(auth) {
+  return String(auth?.key ?? auth?.access ?? "")
+}
+
 export function accountLabelOf(auth) {
   if (!auth) return ""
   const id = String(auth.accountId ?? "").trim()
   if (id) return id
-  const meta = subscriptionMeta(String(auth.access ?? ""))
+  const meta = subscriptionMeta(accessOf(auth))
   return meta?.email || "Duck.ai 订阅"
 }
 
 export function isAnonymous(auth) {
-  const access = String(auth?.access ?? "")
+  const access = accessOf(auth)
   return !access || access === "anonymous"
 }
 
 export function statusOfAuth(auth) {
   if (!auth) return { anonymous: true, plan: "", entitlements: [], paidIds: [], label: "" }
   if (isAnonymous(auth)) return { anonymous: true, plan: "", entitlements: [], paidIds: [], label: String(auth.accountId ?? "") }
-  const meta = subscriptionMeta(String(auth.access))
+  const meta = subscriptionMeta(accessOf(auth))
   return {
     anonymous: false,
     plan: meta?.plan ?? "",

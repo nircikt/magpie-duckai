@@ -115,15 +115,21 @@ export function parseUpstreamBody(text) {
 }
 
 const INPUT_LIMIT_TYPES = new Set(["ERR_INPUT_LIMIT", "ERR_SELECTION_INPUT_LIMIT"])
-const RATE_LIMIT_TYPES = new Set([
-  "ERR_OUTPUT_LIMIT",
+// 硬耗尽：当日/当周/账号额度用尽，重试无意义，须让网关 fail-fast 换号。
+// 错误体含 creditWords（余额/credit/balance）+ brokeWords（余额不足/credits exhausted）
+// 才会被判 failCredit 立即透传；否则会判 failRate 指数重试 again=1000/2000/4000 挂死 30–50s。
+const EXHAUSTED_TYPES = new Set([
   "ERR_CONVERSATION_LIMIT",
   "ERR_USER_LIMIT",
   "ERR_ACCOUNT_LIMIT",
+  "ERR_IMAGE_GENERATION_LIMIT",
+])
+// 软限流：短时间速率限制，稍后可恢复，保留可重试语义。
+const RATE_LIMIT_TYPES = new Set([
+  "ERR_OUTPUT_LIMIT",
   "ERR_RATE_LIMIT",
   "ERR_VOICE_LIMIT",
   "ERR_SERVICE_LIMIT",
-  "ERR_IMAGE_GENERATION_LIMIT",
 ])
 const REFUSAL_TYPES = new Set(["ERR_REFUSAL", "ERR_MODERATION_FLAG", "ERR_MODERATION_UNAVAILABLE"])
 const BROKEN_TYPES = new Set([
@@ -167,12 +173,20 @@ export function classifyUpstream(status, text, { model = "" } = {}) {
   if (INPUT_LIMIT_TYPES.has(type)) {
     return { status: 400, code: CODES.invalidRequest, message: `上游拒收这段输入：${detail}` }
   }
+  if (EXHAUSTED_TYPES.has(type)) {
+    return {
+      status: 429,
+      code: CODES.rateLimited,
+      retryHint: "exhausted",
+      message: `额度已耗尽（余额不足 / credits exhausted）：${detail}。当日/当周额度按出口 IP 或订阅计划计算，UTC 00:00 重置；请换账号或等重置，不要原地重试。`,
+    }
+  }
   if (RATE_LIMIT_TYPES.has(type)) {
     return {
       status: 429,
       code: CODES.rateLimited,
       retryHint: "rate-limited",
-      message: `今日/本周额度已经用完：${detail}。额度按出口 IP 或订阅计划计算，稍后再试或换个账号。`,
+      message: `上游短时限流：${detail}。稍后再试。`,
     }
   }
   if (type.startsWith("ERR_MODEL")) {
