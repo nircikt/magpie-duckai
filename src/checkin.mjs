@@ -69,7 +69,16 @@ export async function checkinOf({ auth, status, now = new Date() }) {
   }
 
   const previous = readRecord(key)
-  const { claimed, streak } = claimToday(key, { now })
+  const { claimed, streak, persisted } = claimToday(key, { now })
+  // 写后复核失败（账本被占用 / 降级只写进半截）：绝不虚报「已确认 / 连续 N 天」（陷阱 #96），
+  // 报 failed 让宿主 30 分钟后重试；claimed 此时为 false、record 为 null，不能落进下面的 done 分支。
+  if (persisted === false) {
+    return {
+      outcome: "failed",
+      message: "签到记录写入失败（本机账本被占用），稍后自动重试",
+      until: new Date(now.getTime() + 30 * 60_000).toISOString(),
+    }
+  }
   if (!claimed && previous?.day === day) {
     return {
       outcome: "done",

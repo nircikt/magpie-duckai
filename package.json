@@ -1,6 +1,6 @@
 {
   "name": "magpie-duckai",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "description": "把 Duck.ai 接进 magpie：匿名与订阅双通道、6 个免登录模型、4 个订阅模型、流式对话、生图、额度窗口与每日签到。",
   "type": "module",
   "main": "./index.mjs",

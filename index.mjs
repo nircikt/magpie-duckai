@@ -473,9 +473,18 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
       async refresh(auth) {
         const cookie = String(auth?.refresh ?? "").trim()
         if (!cookie) return undefined
-        const refreshed = await refreshSubscriptionToken(cookie, { fetchImpl })
-        // 合并回宿主：升级为顶层 key（BUG#3），旧 access 由读取层 key??access 兼容。
-        return { key: refreshed.access, expires: refreshed.expires }
+        try {
+          const refreshed = await refreshSubscriptionToken(cookie, { fetchImpl })
+          // 合并回宿主：升级为顶层 key（BUG#3），旧 access 由读取层 key??access 兼容。
+          return { key: refreshed.access, expires: refreshed.expires }
+        } catch (error) {
+          // 续期失败 ≠ 账号坏（A5/A6）：只有终局鉴权拒绝才标 expired 让宿主 lapse；
+          // 网络/代理死、超时、上游 5xx、WAF 403 一律保留旧 token（返回 undefined，
+          // 宿主下个 refreshLead 再试）。早先这里裸抛 TypeError/502，会让宿主误判
+          // 账号状态或停掉续期调度——一次代理抖动就把仍有效的订阅账号打成失效。
+          if (error?.signIn === "expired") throw error
+          return undefined
+        }
       },
 
       async usage(getAuth, _provider, { signal } = {}) {

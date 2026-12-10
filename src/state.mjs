@@ -9,8 +9,19 @@
 // ③ 坏文件不静默丢弃：解析失败时改名保留为 <name>.corrupt-<ts>-<pid> 再返回 {}。
 //    修前实测：半截 JSON + 已有 streak 7 → load 静默返回 {} → claimToday 把 streak 写成 1，
 //    历史无声消失且没有任何可抢救的副本。
+// ④ 写后复核（第五轮）：以磁盘读回的内容为准，不以 save() 的返回值为准。Windows 上 rename
+//    覆盖「正被另一进程读取」的目标会 EPERM；修前 save() 只删 tmp 返回 false，claimToday 不看
+//    返回值照样报 claimed:true —— 实测并发读者 0ms 节流时 EPERM 率 44.7%、1ms 节流 0.7%，
+//    双进程场景「自报 100/100、实际落盘 99/100」。现在写失败重试 3 次，仍失败返回
+//    persisted:false，checkin 层据此报 failed，绝不虚报「已确认 / 连续 N 天」（陷阱 #96）。
+// ⑤ 锁不得阻塞宿主（第五轮）：claimToday 是同步函数、被 async 钩子直接调用，早先 400×5ms 的
+//    Atomics.wait 实测同步阻塞宿主进程 2323/2360ms —— magpie 网关是单进程多插件，这段时间里
+//    所有 provider 请求、在飞的 SSE 流、GUI 调用一起停摆（1ms 间隔 setInterval 增量 0 次）。
+//    现在最多等 ~100ms；陈旧锁改用 renameSync 原子抢占（修前「statSync 判龄 → rmSync → wx」
+//    四步非原子，实测两个进程 30/30 轮同时持锁，且 A 的 releaseLock 会删掉 B 刚建的锁）。
 import {
   closeSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   openSync,
@@ -30,17 +41,19 @@ const FILE = path.join(
 )
 const LOCK_FILE = `${FILE}.lock`
 const LOCK_WAIT_MS = 5 // 锁被占用时的轮询间隔
-const LOCK_ATTEMPTS = 400 // 最多等 ~2s，等不到就无锁写（仍然重读 merge）
-const LOCK_STALE_MS = 5_000 // 锁龄超过这个值视为崩溃残留，抢过来
+// 早先是 400 次（~2s 上限）：实测同步阻塞宿主 2323/2360ms（见文件头 ⑤）。锁只是 best-effort，
+// 等不到就无锁走「写前重读 merge + 写后复核 + 重试」，不值得为它停摆整个网关。
+const LOCK_ATTEMPTS = 20 // 最多等 ~100ms
+const LOCK_STALE_MS = 5_000 // 锁龄超过这个值视为崩溃残留，原子抢过来
+// 锁的所有权凭证：releaseLock 只删自己的锁，避免抢占竞态下删掉别人刚建的锁。
+const LOCK_TOKEN = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`
 
 function sleepSync(ms) {
-  const until = Date.now() + ms
   try {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
   } catch {
-    while (Date.now() < until) {
-      /* 忙等兜底（Atomics.wait 不可用时） */
-    }
+    // Atomics.wait 不可用（部分运行时禁止主线程等待）时直接放弃等待。早先的兜底是
+    // `while (Date.now() < until) {}` 满核忙等 —— 阻塞 2.3s 还烧满一个核，比阻塞本身更糟。
   }
 }
 
@@ -87,15 +100,45 @@ function load() {
   }
 }
 
-// ① 原子写：tmp + rename。返回是否写成功。
+// 用 tmp 顶替账本文件。Windows 上 renameSync 覆盖「正被另一进程读取」的目标会 EPERM/EBUSY
+// （实测并发读者 0ms 节流时失败率 44.7%、1ms 节流 0.7%、无读者 0%），所以先短重试，
+// 再依次降级到「删+改名」与「直接覆写内容」。
+function replaceWithTmp(tmp) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      renameSync(tmp, FILE)
+      return true
+    } catch (error) {
+      const busy = ["EPERM", "EBUSY", "EACCES", "EEXIST"].includes(error?.code)
+      if (!busy) return false
+      if (attempt < 5) sleepSync(2) // 读者通常几毫秒就放手，重试即可，不必立刻降级
+    }
+  }
+  // 退路一：删掉目标再改名。有一个极短窗口文件不存在（读者会当成空账本），故只作最后手段。
+  try {
+    rmSync(FILE, { force: true })
+    renameSync(tmp, FILE)
+    return true
+  } catch {
+    /* 继续退路二 */
+  }
+  // 退路二：原地覆写内容（目标被共享读打开时通常仍可写）。
+  try {
+    copyFileSync(tmp, FILE)
+    rmSync(tmp, { force: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+// ① 原子写：tmp + rename。返回是否写成功；失败时不留 tmp 垃圾。
 function save(data) {
   const dir = path.dirname(FILE)
   const tmp = path.join(dir, `${path.basename(FILE)}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`)
   try {
     ensureDir()
     writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8")
-    renameSync(tmp, FILE)
-    return true
   } catch {
     try {
       rmSync(tmp, { force: true })
@@ -104,17 +147,44 @@ function save(data) {
     }
     return false
   }
+  if (replaceWithTmp(tmp)) return true
+  try {
+    rmSync(tmp, { force: true })
+  } catch {
+    /* 同上 */
+  }
+  return false
 }
 
-// best-effort 互斥：O_EXCL 建锁文件。拿不到（超时/权限问题）就返回 false，调用方无锁继续。
+// 陈旧锁抢占必须原子：早先是「statSync 判龄 → rmSync → openSync('wx')」四步非原子，
+// 两个进程会同时判 stale、同时 rmSync、同时 wx 成功 → 实测 30/30 轮双双持锁（重叠 300–600ms），
+// 而互斥失效又正好把 ④ 的写后复核暴露给 EPERM。renameSync 覆盖是原子的：抢输的一方拿 ENOENT，
+// 只有一个进程能进入「清掉陈旧锁 → 重新 wx 建锁」。
+function stealStaleLock() {
+  const stale = `${LOCK_FILE}.stale-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    renameSync(LOCK_FILE, stale)
+  } catch {
+    return false // 别人已经抢走，或锁刚被释放
+  }
+  try {
+    rmSync(stale, { force: true })
+  } catch {
+    /* 残骸清不掉也不影响：它已经不是锁文件了 */
+  }
+  return true
+}
+
+// best-effort 互斥：O_EXCL 建锁文件。拿不到（超时/权限问题）就返回 false，调用方无锁继续
+// （仍然重读 merge + 写后复核），绝不死等。
 function acquireLock() {
   for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt++) {
     try {
       const fd = openSync(LOCK_FILE, "wx")
       try {
-        writeSync(fd, String(process.pid))
+        writeSync(fd, LOCK_TOKEN)
       } catch {
-        /* pid 只用于排查 */
+        /* token 只用于 releaseLock 认所有权 */
       }
       closeSync(fd)
       return true
@@ -122,7 +192,9 @@ function acquireLock() {
       if (error?.code !== "EEXIST") return false
       try {
         if (Date.now() - statSync(LOCK_FILE).mtimeMs > LOCK_STALE_MS) {
-          rmSync(LOCK_FILE, { force: true }) // 崩溃残留的陈旧锁
+          // 崩溃残留的陈旧锁：抢到才重试建锁，抢输说明别人已持锁，按新鲜锁退避。
+          if (stealStaleLock()) continue
+          sleepSync(LOCK_WAIT_MS)
           continue
         }
       } catch {
@@ -135,6 +207,13 @@ function acquireLock() {
 }
 
 function releaseLock() {
+  try {
+    // 只删自己的锁：早先无条件 rmSync，抢占竞态下会把别的进程刚建的锁删掉，
+    // 于是第三个进程随即可进入临界区。
+    if (readFileSync(LOCK_FILE, "utf8") !== LOCK_TOKEN) return
+  } catch {
+    return // 锁已不在（被别人抢走或已释放）
+  }
   try {
     rmSync(LOCK_FILE, { force: true })
   } catch {
@@ -151,36 +230,55 @@ export function nextUtcMidnight(now = new Date()) {
   return next
 }
 
-export function readRecord(key) {
-  const data = load()
-  return data[String(key)] ?? null
+// 自有属性才算记录：早先 `data[key] ?? null` 会让 readRecord("__proto__") 返回 {}
+// （Object.prototype 本身）、readRecord("constructor") 返回一个函数，都被当成「已存在的签到记录」。
+function ownRecord(data, id) {
+  return data && typeof data === "object" && Object.hasOwn(data, id) ? data[id] : null
 }
 
-// 返回 { claimed, streak, record }
+export function readRecord(key) {
+  return ownRecord(load(), String(key))
+}
+
+// 返回 { claimed, persisted, streak, record }。
+// persisted:false = 本机账本没写进去（写失败或写后复核不通过）：调用方绝不能据此报
+// 「已确认 / 连续 N 天」，那是虚报（陷阱 #96：签到只认流水实证）。
 export function claimToday(key, { now = new Date() } = {}) {
   const id = String(key)
   const day = utcDay(now)
   const yesterday = utcDay(new Date(now.getTime() - 86_400_000))
 
   // 快路径：今天已经签过就不必抢锁。
-  const peeked = load()[id] ?? {}
+  const peeked = ownRecord(load(), id) ?? {}
   if (peeked.day === day) {
-    return { claimed: false, streak: Number(peeked.streak) || 0, record: peeked }
+    return { claimed: false, persisted: true, streak: Number(peeked.streak) || 0, record: peeked }
   }
 
   ensureDir()
   const locked = acquireLock()
   try {
-    // ② 落盘前重读磁盘并 merge：别的进程在这期间写入的记录不会被内存快照覆盖掉。
-    const fresh = load()
-    const current = fresh[id] ?? {}
-    if (current.day === day) {
-      return { claimed: false, streak: Number(current.streak) || 0, record: current }
+    let streak = 0
+    // 写失败/复核不通过就重来一轮（重读 → merge → 写 → 复核），最多 3 次。
+    for (let attempt = 0; attempt < 8; attempt++) {
+      // ② 落盘前重读磁盘并 merge：别的进程在这期间写入的记录不会被内存快照覆盖掉。
+      const fresh = load()
+      const current = ownRecord(fresh, id) ?? {}
+      if (current.day === day) {
+        return { claimed: false, persisted: true, streak: Number(current.streak) || 0, record: current }
+      }
+      streak = current.day === yesterday ? (Number(current.streak) || 0) + 1 : 1
+      const record = { day, streak, at: now.toISOString() }
+      if (!save({ ...fresh, [id]: record })) continue
+      // ④ 写后复核：以磁盘读回的内容为准，不以 save() 的返回值为准
+      //    （Windows rename 在并发读者下会 EPERM，降级路径也可能只写进一半）。
+      const back = ownRecord(load(), id)
+      if (back && back.day === day && Number(back.streak) === Number(streak)) {
+        return { claimed: true, persisted: true, streak, record }
+      }
+      // 复核不通过（并发写者刚覆盖 / 降级写半截）：让别的进程放手再来一轮，避免空转重试。
+      sleepSync(2)
     }
-    const streak = current.day === yesterday ? (Number(current.streak) || 0) + 1 : 1
-    const record = { day, streak, at: now.toISOString() }
-    save({ ...fresh, [id]: record })
-    return { claimed: true, streak, record }
+    return { claimed: false, persisted: false, streak, record: null }
   } finally {
     if (locked) releaseLock()
   }

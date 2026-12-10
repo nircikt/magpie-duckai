@@ -10,7 +10,7 @@ import { __testables } from "../src/cffi-transport.mjs"
 const { Worker } = __testables
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-// runTask 里有多个 await（writeLine/readLine），单次 setImmediate 不够���多轮宏任务把微任务队列冲干净。
+// runTask 里有多个 await（writeLine/readLine），单次 setImmediate 不够，需要多轮宏任务把微任务队列冲干净。
 async function flush(times = 8) {
   for (let i = 0; i < times; i++) await sleep(0)
 }

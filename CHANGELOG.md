@@ -1,4 +1,14 @@
-# 1.1.3
+# 1.1.4
+
+第五轮全面自检：精读 index.mjs 与 src 全部模块（challenge/cffi-transport/relay/upstream/errors/usage/checkin/auth/models/history/state/images/context）+ bin/transport.py。修复 6 组确认 bug，集中在**错误分类与账号保护**；1.1.3 已硬化的并发/SSE/账本/挑战链未发现新功能缺陷。
+
+- **BUG（A5/A6，续期瞬态失败误杀账号）**：`index.mjs` 的 `auth.refresh` 钩子不 catch `refreshSubscriptionToken` 的异常——网络/代理死（fetch 抛 `TypeError`）、超时（`TimeoutError`）、上游 5xx（`ApiError status=502`）全部**裸抛给宿主**，一次代理抖动就把仍有效的订阅账号误判失效或停掉续期调度。实测：`network-throw → THREW TypeError`、`http-500/502 → THREW ApiError 502`、`timeout → THREW TimeoutError`（仅 401 正确标 expired）。**修复**：包 try/catch，`signIn==="expired"` 才重抛，其余 `return undefined` 保留旧 token，宿主下个 `refreshLead`（10 分钟）再试。修后：`network/500/502/timeout → RETURNED undefined`，`401 → THREW expired`。
+- **BUG（取消 vs 超时分类，BUG #165 真因）**：`openChatStream` 三处只判 `signal?.aborted` 就报 499「请求已被取消」，把插件自己的预算超时（`AbortSignal.timeout` 的 `TimeoutError`，CHAT_TIMEOUT_MS）也记成取消 → 网关不重试、账本记 canceled。**修复**：新增 `cancelError(signal)`，`reason.name==="TimeoutError"` → 504 upstream_timeout，主动 abort 才 499。
+- **BUG（挑战租约失败误摘号）**：`manager.acquire()` 打的是匿名挑战端点 `/duckchat/v1/status`（不带账号 authorization），其 `ChallengeError` 早先在 try 之外裸抛——挑战端点 401 被宿主当成账号失效而摘号，429 退化成无 creditWords 的英文体被网关判 failRate 指数重试挂死 30–50s，418 裸传。**修复**：新增 `challengeLeaseError(error, signal)`，401/403 → 502+kept（绝不摘号），429/418 走 `apiErrorFromUpstream` 同源映射，网络失败 → 503+kept。
+- **BUG（retryHint 丢失）**：`openChatStream` 终态 throw 只传 status/code/signIn，把 `classifyUpstream` 算好的 `retryHint` 丢掉 → index.mjs 拿到的永远空串，429 给不出 Retry-After。**修复**：终态与连续拒绝两处 throw 都带 `retryHint`。
+- **BUG（refresh 403 泛化正则误杀，skill 铁律 7 / A5）**：`refreshSubscriptionToken` 的 403 分支曾自写正则 `/refresh|token.*(expired|invalid)|sign in/i` 匹配 message，而非 JSON 响应 message 是整段 HTML——CF 拦截页 `<meta http-equiv="refresh">`、"please refresh the page"、ERR_RATE_LIMIT 的 "refresh later"、ERR_COUNTRY_NOT_SUPPORTED 的 "sign in" 全命中，6 种 body 全被误判 401+expired。**修复**：改用 `classifyUpstream(403, text)` 同源判据，仅 `mapped.signIn==="expired"` 才标失效；限流体给 429+kept（网关 fail-fast），其余 503+kept。
+- **BUG（签到账本写失败虚报，陷阱 #96）**：`state.mjs` 的 `claimToday` 早先忽略 `save()` 返回值、`checkin.mjs` 不看落盘结果——Windows rename 覆盖正被读取的目标会 EPERM（实测并发读者 0ms 节流失败率 44.7%），写失败仍报「已确认 / 连续 N 天」。另：陈旧锁抢占曾是「statSync 判龄→rmSync→wx」四步非原子（实测两进程 30/30 轮双双持锁），`releaseLock` 无条件删锁会删掉别人刚建的锁，`acquireLock` 400×5ms 同步阻塞宿主实测 2323/2360ms。**修复**：`save` 走 `replaceWithTmp`（rename 短重试→删+改名→原地覆写三级降级）；`claimToday` 写后读回复核（day+streak 双校验）、失败重试 8 次（2ms 退避）、仍失败返回 `persisted:false`；`checkinOf` 消费 `persisted===false` 报 `failed`（30 分钟后重试）绝不虚报；`stealStaleLock` 用 `renameSync` 原子抢占、`releaseLock` 凭 `LOCK_TOKEN` 只删自己的锁、`LOCK_ATTEMPTS` 400→20（~100ms）、去掉满核忙等兜底。
+- **回归 134 → 151**：新增 `tests/audit-round5.test.mjs` 13 条 + `tests/audit-round5-state.test.mjs` 4 条（refresh 钩子网络/超时/5xx/WAF 保留旧 token、401 与 403-authish 标 expired、成功合并顶层 key 不带 type:success、无 cookie 不打上游；cancelError 504/499 分流；refresh 403 CF-meta-refresh/ERR_RATE_LIMIT/ERR_COUNTRY 不误杀）。顺带修复 `tests/transport.test.mjs`、`src/upstream.mjs` 各一处注释乱码（U+FFFD）。`npm test` 151/151，`npm run check` 5/5。# 1.1.3
 
 四轮全面自检修复（**134 单测全绿** + check 5/5 + 真上游 3 条并发 chat 全 200 且正文精确匹配）。本轮 24 项确认 bug，重点是**并发**与**静默数据损坏**两类——单条请求永远是绿的，只有并行/异常退出/背压/畸形输入才暴露。
 

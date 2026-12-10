@@ -39,6 +39,49 @@ export function withTimeout(signal, ms) {
   return controller.signal
 }
 
+// 取消 vs 上游超时：AbortSignal.timeout 触发时 reason.name === "TimeoutError"，那是插件自己的
+// 预算到期（CHAT_TIMEOUT_MS），必须报 504 upstream_timeout；只有调用方主动 abort 才是 499。
+// 早先三处都只判 signal?.aborted，于是上游超时被记成「请求已被取消」→ 网关不重试、账本记 canceled
+// （BUG #165 里 status:499 ms:119950 fail:"canceled"：挂死是真的，但分类是这里错的）。
+function isTimeoutAbort(signal) {
+  return Boolean(signal?.aborted) && signal?.reason?.name === "TimeoutError"
+}
+
+export function cancelError(signal) {
+  if (isTimeoutAbort(signal)) {
+    return new ApiError(`等待上游超时：${String(signal?.reason?.message ?? "").slice(0, 160)}`, {
+      status: 504,
+      code: CODES.upstreamTimeout,
+    })
+  }
+  return new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
+}
+
+// 挑战租约失败的映射。manager.acquire() 打的是 /duckchat/v1/status —— 匿名挑战端点，请求里
+// 根本不带账号 authorization，所以它的任何状态都不得让宿主标记账号登录失效。
+// 早先 acquire() 在 try 之外，ChallengeError（有 .status/.type、没有 .code）裸抛出去：
+// 挑战端点的 401 被宿主当成「这个账号失效」而摘号；429 退化成 code=upstream_error 的英文体
+// （无 creditWords/brokeWords → 网关判 failRate 指数重试 again=1000/2000/4000 挂死 30–50s）；
+// 418 裸传（宿主不认识的状态码）；网络失败给 502 而不是 503+kept。
+function challengeLeaseError(error, signal) {
+  if (signal?.aborted) return cancelError(signal)
+  const status = Number(error?.status) || 0
+  const body = typeof error?.body === "string" ? error.body : ""
+  if (status === 429 || status === 418) return apiErrorFromUpstream(status, body)
+  if (status === 401 || status === 403) {
+    return new ApiError(
+      `Duck.ai 挑战端点拒绝了请求（HTTP ${status}）：${String(body || error?.message || "").slice(0, 160)}`,
+      { status: 502, code: CODES.challengeFailed, signIn: "kept" },
+    )
+  }
+  if (status >= 400) return apiErrorFromUpstream(status, body)
+  return new ApiError(`连不上 Duck.ai 挑战端点：${String(error?.message ?? error).slice(0, 160)}`, {
+    status: 503,
+    code: CODES.upstreamUnavailable,
+    signIn: "kept",
+  })
+}
+
 async function challengeModule() {
   challengePromise ??= import("./challenge.mjs").catch((error) => {
     challengePromise = null
@@ -210,10 +253,16 @@ export async function openChatStream({
 
   let lastFailure = null
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (signal?.aborted) throw new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
+    if (signal?.aborted) throw cancelError(signal)
     // 最小请求间隔：串行取槽，避免并发请求同时绕过 MINIMUM_GAP_MS。
     await takeChatGap(signal)
-    const lease = await manager.acquire({ reason: `chat:${model}` })
+    // acquire() 必须映射后再抛：见 challengeLeaseError 注释（挑战端点不带账号凭据）。
+    let lease
+    try {
+      lease = await manager.acquire({ reason: `chat:${model}` })
+    } catch (error) {
+      throw challengeLeaseError(error, signal)
+    }
     // 第 3 次尝试是降级形态：去掉 reasoningEffort 与联网开关，只发最朴素的对话体。
     const attemptBody =
       attempt < 2 ? body : buildChatBody({ history, model, reasoningEffort: "", webSearch: false, image: false })
@@ -229,7 +278,7 @@ export async function openChatStream({
       lease.commit(response.headers)
     } catch (error) {
       lease.release()
-      if (signal?.aborted) throw new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
+      if (signal?.aborted) throw cancelError(signal)
       throw new ApiError(`连不上 Duck.ai 上游：${String(error?.message ?? error).slice(0, 200)}`, {
         status: 503,
         code: CODES.upstreamUnavailable,
@@ -263,11 +312,20 @@ export async function openChatStream({
       lastFailure = mapped
       continue
     }
-    throw new ApiError(mapped.message, { status: mapped.status, code: mapped.code, signIn: mapped.signIn ?? "" })
+    // retryHint 必须带出去：宿主/网关据此判 fail-fast（exhausted）还是可重试（rate-limited /
+    // client-rejected）。早先这一跳只传 status/code/signIn，classifyUpstream 算好的 retryHint
+    // 被丢掉，于是 index.mjs 拿到的 mapped.retryHint 永远是空串（429 也就永远给不出 Retry-After）。
+    throw new ApiError(mapped.message, {
+      status: mapped.status,
+      code: mapped.code,
+      retryHint: mapped.retryHint ?? "",
+      signIn: mapped.signIn ?? "",
+    })
   }
   throw new ApiError(lastFailure?.message ?? "上游连续拒绝请求", {
     status: lastFailure?.status ?? 502,
     code: lastFailure?.code ?? CODES.challengeFailed,
+    retryHint: lastFailure?.retryHint ?? "",
   })
 }
 
@@ -347,19 +405,34 @@ export async function refreshSubscriptionToken(refreshCookie, { fetchImpl = fetc
     throw new ApiError("refresh cookie 已失效，请重新登录", { status: 401, code: CODES.signInRequired, signIn: "expired" })
   }
   if (response.status === 403) {
-    // 403 不一定是凭据失效：出口 WAF/地区限制也回 403（多为 HTML）。只有 JSON 里明确鉴权错误才标 expired，
-    // 否则保留现有登录（kept），避免一次 WAF 抖动打死订阅账号。
+    // 403 不一定是凭据失效：出口 WAF/地区限制也回 403（多为 HTML）。判据必须与 classifyUpstream
+    // 同源。这里曾自己写了一条泛化正则去匹配 message：
+    //   /refresh|token.*(expired|invalid|invalid.*token)|sign in/i
+    // 而 message 对非 JSON 响应是整段 HTML 原文（errors.mjs 取前 400 字符）：CF 拦截页的
+    // <meta http-equiv="refresh">、"please refresh the page"、ERR_RATE_LIMIT 的 "refresh later"、
+    // ERR_COUNTRY_NOT_SUPPORTED 文案里的 "sign in" 全部命中；type 那半边 /AUTH|TOKEN|SIGN|UNAUTHOR/i
+    // 同样漏（ERR_TOKEN_LIMIT 含 TOKEN、ERR_SIGNATURE_INVALID 含 SIGN）。实测 6 种 body 全被误判成
+    // 401+expired，而同一个 body 交给 classifyUpstream 判得全对（503 kept / 429 / 403 country）
+    // ——一次 WAF 抖动就能打死有效订阅账号（skill 铁律 7 / battle-tested A5 明文禁止的泛化正则）。
     const text = await response.text().catch(() => "")
-    const body = parseUpstreamBody(text)
-    const authish = /AUTH|TOKEN|SIGN|UNAUTHOR/i.test(body.type) || /refresh|token.*(expired|invalid|invalid.*token)|sign in/i.test(body.message)
-    if (authish) {
+    const mapped = classifyUpstream(403, text)
+    if (mapped.signIn === "expired") {
       throw new ApiError("refresh cookie 已失效，请重新登录", { status: 401, code: CODES.signInRequired, signIn: "expired" })
     }
-    throw new ApiError("刷新订阅 token 被出口/WAF 拒绝（HTTP 403），保留现有登录；换一条代理线路后重试。", {
-      status: 503,
-      code: CODES.upstreamUnavailable,
-      signIn: "kept",
-    })
+    // 其余一律保留现有登录：限流体给 429（让网关 fail-fast，而不是按 failRate 指数重试），
+    // 别的（WAF/地区/未知）给 503+kept，宿主 30s 后再试。
+    const limited = mapped.status === 429
+    throw new ApiError(
+      limited
+        ? `刷新订阅 token 被上游限流（HTTP 403）：${mapped.message}`
+        : `刷新订阅 token 被出口/WAF 拒绝（HTTP 403），保留现有登录；换一条代理线路后重试。${mapped.message}`,
+      {
+        status: limited ? 429 : 503,
+        code: limited ? CODES.rateLimited : CODES.upstreamUnavailable,
+        retryHint: mapped.retryHint ?? (limited ? "rate-limited" : "upstream"),
+        signIn: "kept",
+      },
+    )
   }
   if (!response.ok) throw new ApiError(`刷新订阅 token 失败：HTTP ${response.status}`, { status: 502, code: CODES.upstreamError })
   const json = await response.json().catch(() => null)
