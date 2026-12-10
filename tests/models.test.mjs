@@ -14,6 +14,10 @@ import {
   resetCatalogue,
   staticTable,
 } from "../src/models.mjs"
+import { statusOfAuth } from "../src/auth.mjs"
+
+const b64url = (value) => Buffer.from(JSON.stringify(value)).toString("base64url")
+const makeJwt = (payload, signature = "sig") => `${b64url({ alg: "RS256", typ: "JWT" })}.${b64url(payload)}.${signature}`
 
 const CATALOGUE = {
   models: [
@@ -46,6 +50,7 @@ test("模型声明五模态布尔与能力（不静默失效）", () => {
 })
 
 test("订阅档位映射到付费模型", () => {
+  resetCatalogue() // 目录为空时只看静态表；paidIdsFor 现在还会并入 live 目录（P1-8）
   assert.deepEqual(paidIdsFor(["plus"]).sort(), ["claude-sonnet-5-5", "gpt-6.1-terra"])
   assert.equal(paidIdsFor(["pro"]).length, 4)
   assert.deepEqual(paidIdsFor([]), [])
@@ -111,5 +116,134 @@ test("目录失败 30s 内不重试，30s 后 stale；仍标记兜底", () => {
   assert.equal(catalogueStale(1_000 + 29_999), false)
   assert.equal(catalogueStale(1_000 + 30_000), true)
   assert.equal(catalogueFallback(1_000 + 1), true)
+  resetCatalogue()
+})
+
+// ===== P1-7：目录里同 id 出现两次 → modelTable（后者胜）与 definitionFor（前者胜）不一致 =====
+const DUP_CATALOGUE = {
+  models: [
+    { id: "dup-model", name: "OLD", accessTier: ["free"], supportedReasoningEffort: ["none"], supportsImageUpload: false, supportedTools: [] },
+    {
+      id: "dup-model",
+      name: "NEW",
+      accessTier: ["plus", "pro"],
+      supportedReasoningEffort: ["none", "low", "medium"],
+      supportsImageUpload: true,
+      supportedTools: ["WebSearch"],
+    },
+    { id: "gpt-6-luna", name: "GPT-6 Luna", accessTier: ["free"], supportedReasoningEffort: ["none"], supportsImageUpload: false, supportedTools: [] },
+  ],
+}
+
+test("P1-7 重复 id 按「后写覆盖」去重，modelTable 与 definitionFor 拿到同一条", () => {
+  resetCatalogue()
+  assert.equal(adoptCatalogue(DUP_CATALOGUE), true)
+  const paidIds = paidIdsFor(["pro"])
+  assert.equal(paidIds.filter((id) => id === "dup-model").length, 1, "paid 集合里该 id 只应出现一次")
+  assert.equal(new Set(paidIds).size, paidIds.length, "paid 集合不应有重复 id")
+
+  const table = modelTable({ paidIds })
+  const def = definitionFor("dup-model", { paidIds })
+  assert.equal(Object.keys(table).filter((id) => id === "dup-model").length, 1, "模型表里该 id 只出现一次")
+  // 修前：modelTable 给 NEW、definitionFor 给 OLD → 列表里有、对话 404
+  assert.equal(def?.name, "NEW")
+  assert.equal(table["dup-model"].name, "NEW")
+  assert.deepEqual(def?.efforts, ["none", "low", "medium"])
+  assert.deepEqual(Object.keys(table["dup-model"].variants ?? {}), ["none", "low", "medium"], "两处 efforts 必须一致")
+  assert.equal(table["dup-model"].free, undefined, "后写那条是付费档，不能标 free")
+  // 后写那条带 supportedTools:["WebSearch"]，前一条没有 —— 用它验证「后写覆盖」真的生效
+  assert.equal(def?.webSearch, true, "definitionFor 拿到的是后写那条")
+  assert.match(table["dup-model"].tag, /联网/, "modelTable 拿到的是后写那条")
+
+  // 匿名（无付费权益）两处都拿不到
+  assert.equal(definitionFor("dup-model", { paidIds: [] }), null)
+  assert.equal(modelTable({ paidIds: [] })["dup-model"], undefined)
+  resetCatalogue()
+})
+
+// ===== P1-8：上游新增付费模型（不在静态 PAID_MODELS 里）此前对付费用户完全不可见 =====
+const NEW_PAID_CATALOGUE = {
+  models: [
+    { id: "gpt-6-luna", name: "GPT-6 Luna", accessTier: ["free"], supportedReasoningEffort: ["none", "low"], supportsImageUpload: true, supportedTools: ["WebSearch"] },
+    { id: "brand-new-pro", name: "Brand New Pro", accessTier: ["pro"], supportedReasoningEffort: ["none", "high"], supportsImageUpload: true, supportedTools: ["WebSearch"] },
+    { id: "brand-new-plus", name: "Brand New Plus", accessTier: ["plus", "pro"], supportedReasoningEffort: ["none"], supportsImageUpload: false, supportedTools: [] },
+  ],
+}
+
+test("P1-8 live 目录里的新付费模型并入 paid 集合，静态表仍是兜底", () => {
+  resetCatalogue()
+  adoptCatalogue(NEW_PAID_CATALOGUE)
+  const proIds = paidIdsFor(["pro"])
+  assert.ok(proIds.includes("brand-new-pro"), "pro 权益要能看到上游新增的 pro 模型")
+  assert.ok(proIds.includes("brand-new-plus"))
+  for (const id of ["gpt-6.1-terra", "claude-sonnet-5-5", "gpt-6.2-sol", "claude-opus-5-5"]) {
+    assert.ok(proIds.includes(id), `静态兜底 ${id} 不能丢`)
+  }
+
+  const plusIds = paidIdsFor(["plus"])
+  assert.ok(plusIds.includes("brand-new-plus"), "plus 权益要能看到 accessTier 含 plus 的新模型")
+  assert.ok(!plusIds.includes("brand-new-pro"), "plus 不该拿到 pro 专属新模型")
+  assert.deepEqual(paidIdsFor([]), [], "匿名没有付费集合")
+
+  // pro：modelTable 与 definitionFor 都拿得到
+  const proTable = modelTable({ paidIds: proIds })
+  assert.ok(proTable["brand-new-pro"], "pro 的模型表里应有新模型")
+  assert.equal(proTable["brand-new-pro"].free, undefined)
+  assert.deepEqual(Object.keys(proTable["brand-new-pro"].variants ?? {}), ["none", "high"])
+  assert.equal(definitionFor("brand-new-pro", { paidIds: proIds })?.id, "brand-new-pro")
+  assert.equal(definitionFor("duckai/brand-new-pro", { paidIds: proIds })?.id, "brand-new-pro", "带 provider 前缀也要能解析")
+
+  // plus：拿得到 plus 档新模型，拿不到 pro 专属
+  assert.equal(definitionFor("brand-new-plus", { paidIds: plusIds })?.id, "brand-new-plus")
+  assert.equal(definitionFor("brand-new-pro", { paidIds: plusIds }), null)
+
+  // 匿名：两处都拿不到
+  assert.equal(definitionFor("brand-new-pro", { paidIds: [] }), null)
+  assert.equal(modelTable({ paidIds: [] })["brand-new-pro"], undefined)
+  assert.deepEqual(Object.keys(modelTable({ paidIds: [] })).sort(), ["gpt-6-luna", "gpt-image-2-5"])
+  resetCatalogue()
+})
+
+test("P1-8 端到端：pro JWT 账号经 statusOfAuth 就能选到新付费模型，匿名账号不能", () => {
+  resetCatalogue()
+  adoptCatalogue(NEW_PAID_CATALOGUE)
+  const proToken = makeJwt({
+    email: "pro@example.com",
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    entitlements: [{ product: "duck.ai", name: "pro" }],
+  })
+  const info = statusOfAuth({ key: proToken, uid: "duckai-sub-pro@example.com" })
+  assert.equal(info.anonymous, false)
+  assert.equal(info.plan, "pro")
+  assert.ok(info.paidIds.includes("brand-new-pro"), "pro 账号的 paidIds 应含上游新模型")
+  assert.equal(definitionFor("brand-new-pro", { paidIds: info.paidIds })?.id, "brand-new-pro")
+  assert.ok(modelTable({ paidIds: info.paidIds })["brand-new-pro"])
+
+  const anon = statusOfAuth({ key: "anonymous" })
+  assert.equal(anon.anonymous, true)
+  assert.deepEqual(anon.paidIds, [])
+  assert.equal(definitionFor("brand-new-pro", { paidIds: anon.paidIds }), null)
+  assert.equal(modelTable({ paidIds: anon.paidIds })["brand-new-pro"], undefined)
+  resetCatalogue()
+})
+
+// ===== 声明层核对：config 静态表用 tool_call、provider.models 用 toolcall，两处都必须显式 false =====
+test("声明层：live 目录构造出的模型也显式 tool_call=false 与 toolcall=false", () => {
+  resetCatalogue()
+  adoptCatalogue({
+    models: [{ id: "gpt-6-luna", name: "GPT-6 Luna", accessTier: ["free"], supportedReasoningEffort: ["none"], supportsImageUpload: false, supportedTools: [] }],
+  })
+  const live = modelTable({ paidIds: [] })["gpt-6-luna"]
+  assert.equal(live.tool_call, false, "config 静态表字段 tool_call 必须显式 false（缺字段宿主会回退 models.dev 投票）")
+  assert.equal(live.toolcall, false, "provider.models 字段 toolcall 必须显式 false")
+  assert.equal(live.capabilities.toolcall, false)
+  assert.equal(live.attachment, false)
+  assert.deepEqual(live.capabilities.input, { text: true, image: false, audio: false, video: false, pdf: false })
+
+  // index.mjs 的 config() 用的就是 staticTable()，同样两个字段都要在
+  const cfg = staticTable()["gpt-6-luna"]
+  assert.equal(cfg.tool_call, false)
+  assert.equal(cfg.toolcall, false)
+  assert.equal(Object.keys(cfg).includes("tool_call"), true)
   resetCatalogue()
 })

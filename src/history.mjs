@@ -86,16 +86,33 @@ export function foldSystem(parts) {
 }
 
 export function mergeAdjacent(parts) {
+  // 这里曾经把连续同 role 的消息拼成一条：拼完再交给 trimParts 按单条上限（19000）裁剪，
+  // 于是预算（60000）内的内容被 clipText 砍成「头 + 尾」白丢——实测 40 条 user×1500
+  // （总 60078）先合并成 1 条、再裁到 19000，丢 41000+ 字符。
+  // 上游实测接受多条独立 user 消息（见 toUpstream 注释），所以现在**不合并**：
+  // 每条消息保留为独立条目，只有单条自己超过 MAX_MESSAGE_CHARS 时才被裁剪；
+  // 预算裁剪的粒度也随之变成「整条丢弃最早轮次」，不再一次损失上万字符。
+  // 丢弃规则：trimParts 从最新一条往前累加，装不下就停（最早的轮次被丢，并留一条省略说明）。
+  // 函数名保留（外部/测试仍按此名导入），语义已改为「规范化相邻消息」。
   const out = []
-  for (const part of parts) {
-    const previous = out[out.length - 1]
-    if (previous && previous.role === part.role) {
-      previous.text = `${previous.text}\n\n${part.text}`
-      continue
-    }
-    out.push({ ...part })
+  for (const part of Array.isArray(parts) ? parts : []) {
+    const text = String(part?.text ?? "")
+    if (!text.trim()) continue // 不产生空消息
+    out.push({ ...part, text })
   }
   return out
+}
+
+// 截断点落在 UTF-16 代理对中间会留下孤立代理：末尾高位代理（0xD800-0xDBFF）或
+// 开头低位代理（0xDC00-0xDFFF）。孤立代理经 JSON.stringify 变成 "\ud83d"，
+// Python 端 encode("utf-8") 直接 UnicodeEncodeError（本通道走 bin/transport.py）。
+// 修边宁可少一个码元（结果仍 ≤ max），也不留孤立代理。
+// end=false 用于「尾段」（其末尾就是原文末尾，没被截断）；start=false 用于「头段」。
+function trimSurrogateEdge(text, { start = true, end = true } = {}) {
+  let s = String(text ?? "")
+  if (end && /[\uD800-\uDBFF]$/.test(s)) s = s.slice(0, -1)
+  if (start && /^[\uDC00-\uDFFF]/.test(s)) s = s.slice(1)
+  return s
 }
 
 export function clipText(text, max) {
@@ -103,11 +120,13 @@ export function clipText(text, max) {
   if (!Number.isFinite(max) || max <= 0) return ""
   if (s.length <= max) return s
   const marker = "\n…(中间省略)…\n"
-  if (max <= marker.length + 8) return s.slice(0, max)
+  if (max <= marker.length + 8) return trimSurrogateEdge(s.slice(0, max), { start: false })
   const usable = max - marker.length
   const head = Math.max(1, Math.floor(usable * 0.55))
   const tail = Math.max(0, usable - head)
-  return s.slice(0, head) + marker + (tail > 0 ? s.slice(-tail) : "")
+  const headText = trimSurrogateEdge(s.slice(0, head), { start: false })
+  const tailText = tail > 0 ? trimSurrogateEdge(s.slice(-tail), { end: false }) : ""
+  return headText + marker + tailText
 }
 
 export function trimParts(parts, { budget = CONTEXT_BUDGET_CHARS, maxMessage = MAX_MESSAGE_CHARS } = {}) {

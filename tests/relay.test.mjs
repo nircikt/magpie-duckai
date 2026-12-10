@@ -171,3 +171,106 @@ test("空闲看门狗：持续 PING 无真实帧也会超时（keepalive 不续�
     /空闲超时/,
   )
 })
+
+// ── 第四轮回归 ────────────────────────────────────────────────
+
+test("frames：上游最后一个事件缺结尾空行时不泄漏 data: 前缀", async () => {
+  const result = await collectFrames(source(['data: {"role":"assistant","message":"hi"}']))
+  assert.equal(result.content, "hi")
+})
+
+test("frames：多行 data 末行无换行仍按行解析", async () => {
+  const out = []
+  for await (const frame of frames(source(['data: {"role":"assistant","me\n', 'data: ssage":"多行"}']))) out.push(frame)
+  assert.deepEqual(out, ['{"role":"assistant","me\nssage":"多行"}'])
+})
+
+test("frames：单换行结尾不给正文追加多余换行", async () => {
+  const out = []
+  for await (const frame of frames(source(["data: hello\n"]))) out.push(frame)
+  assert.deepEqual(out, ["hello"])
+})
+
+test("frames：末尾残留的 SSE 元信息行被忽略", async () => {
+  const out = []
+  for await (const frame of frames(source(["event: message"]))) out.push(frame)
+  assert.deepEqual(out, [])
+})
+
+test("readFrame：JSON 正文里的字面控制标记不被误剥", async () => {
+  const raw = sse({ role: "assistant", message: "duck.ai 用 [PING] 做心跳，[CHAT_TITLE:x] 更新标题" })
+  const result = await collectFrames(source([raw]))
+  assert.equal(result.content, "duck.ai 用 [PING] 做心跳，[CHAT_TITLE:x] 更新标题")
+})
+
+test("readFrame：JSON 正文中部的 [DONE] 不终止流", async () => {
+  const raw = sse({ role: "assistant", message: "结束标记写作 [DONE] 但正文继续" }) + sse({ role: "assistant", message: "第二句" })
+  const result = await collectFrames(source([raw]))
+  assert.match(result.content, /第二句/)
+  assert.match(result.content, /\[DONE\]/)
+})
+
+test("readFrame：裸文本中部的 [DONE] 不误判终止", async () => {
+  const raw = "前文 [DONE] 后文\n\n" + sse({ role: "assistant", message: "第二句" })
+  const result = await collectFrames(source([raw]))
+  assert.match(result.content, /前文/)
+  assert.match(result.content, /第二句/)
+})
+
+test("readFrame：帧尾标记仍按既有契约剥离并终止", () => {
+  const tail = readFrame("你好[PING][DONE]")
+  assert.equal(tail.kind, "text")
+  assert.equal(tail.text, "你好")
+  assert.equal(tail.terminal, true)
+  assert.equal(readFrame("[PING]").kind, "ignored")
+  assert.equal(readFrame("[DONE]").kind, "terminal")
+})
+
+test("collectFrames：只有 reasoning 无正文不算空回答（与非流式 502 / 流式 200 对齐）", async () => {
+  const result = await collectFrames(source([sse({ role: "assistant", reasoning: "只想了一下" })]))
+  assert.equal(result.empty, false)
+  assert.equal(result.content, "")
+  assert.equal(result.reasoning, "只想了一下")
+})
+
+test("空闲看门狗：消费方背压停顿不误判 504", async () => {
+  async function* twoFrames() {
+    yield 'data: {"role":"assistant","message":"a"}\n\n'
+    yield 'data: {"role":"assistant","message":"b"}\n\n'
+  }
+  const out = []
+  for await (const frame of withIdleWatchdog(twoFrames(), { idleMs: 40 })) {
+    out.push(frame)
+    await new Promise((resolve) => setTimeout(resolve, 120)) // 消费方停顿远超 idleMs
+  }
+  assert.equal(out.length, 2)
+})
+
+test("空闲看门狗：超时调用 onCancel 取消底层，且不被挂死源拖住", async () => {
+  let cancelled = false
+  async function* hanging() {
+    yield 'data: {"role":"assistant","message":"a"}\n\n'
+    await new Promise(() => {})
+  }
+  const started = Date.now()
+  await assert.rejects(async () => {
+    for await (const _frame of withIdleWatchdog(hanging(), { idleMs: 30, onCancel: () => (cancelled = true) })) {
+      /* drain */
+    }
+  }, /空闲超时/)
+  assert.equal(cancelled, true)
+  assert.ok(Date.now() - started < 3_000, `清理耗时 ${Date.now() - started}ms，不该被挂死源拖住`)
+})
+
+test("collectFrames：看门狗超时时透传 onCancel（回归：非流式路径无兜底取消）", async () => {
+  let cancelled = false
+  async function* hanging() {
+    yield 'data: {"role":"assistant","message":"a"}\n\n'
+    await new Promise(() => {})
+  }
+  await assert.rejects(
+    () => collectFrames(hanging(), { idleMs: 30, onCancel: () => (cancelled = true) }),
+    /空闲超时/,
+  )
+  assert.equal(cancelled, true)
+})

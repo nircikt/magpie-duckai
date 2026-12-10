@@ -80,27 +80,39 @@ export function staticTable({ paidIds = [] } = {}) {
 }
 
 // 把上游目录折成内部定义；上游的 accessTier 含 "free" 即匿名可用。
+// 同 id 重复出现时统一「后写覆盖」：修前 modelTable（对象赋值，后者胜）与
+// definitionFor（find，前者胜）会给出两条不同的定义 —— 表现为「模型列表里有、对话 404」。
 export function adoptCatalogue(payload, { now = Date.now() } = {}) {
   const list = Array.isArray(payload?.models) ? payload.models : []
-  const models = []
+  const byId = new Map()
   for (const entry of list) {
     const id = String(entry?.id ?? "").trim()
     if (!id) continue
-    const tiers = Array.isArray(entry.accessTier) ? entry.accessTier.map(String) : []
+    const tiers = Array.isArray(entry.accessTier) ? entry.accessTier.map((t) => String(t).toLowerCase()) : []
     const free = tiers.includes("free")
     const fallback = definitionOf(id)
     const rawEfforts = entry.supportedReasoningEffort
     // 上游显式给空数组 = 该模型确实没有思考档；不能复活静态兜底（否则宿主显示无效档位，发送即 400）。
     const efforts = Array.isArray(rawEfforts) ? normalizeEfforts(rawEfforts) : fallback.efforts
-    models.push({
+    // 付费档位判定顺序：上游显式 tier 字段 → 静态表 → 上游 accessTier 推导 → 兜底 plus。
+    // accessTier 只用于「静态表里没有的新模型」（P1-8：新付费模型此前落到兜底，付费用户看不到）；
+    // 静态表已有的模型保持原档位，避免上游字段抖动把 plus 模型误升成 pro 专属。
+    // 注意不能用 definitionOf 的兜底对象（它对未知 id 合成 tier:"free"，会把付费模型放给匿名）。
+    const explicitTier = ["plus", "pro"].includes(String(entry.tier ?? "").toLowerCase())
+      ? String(entry.tier).toLowerCase()
+      : ""
+    const staticTier = FREE_MODELS.find((m) => m.id === id)?.tier ?? PAID_MODELS.find((m) => m.id === id)?.tier ?? ""
+    const tierFromAccess = tiers.includes("plus") ? "plus" : tiers.includes("pro") ? "pro" : ""
+    byId.set(id, {
       id,
       name: String(entry.name ?? fallback.name ?? id),
-      tier: free ? "free" : String(entry.tier ?? "") || (PAID_MODELS.find((m) => m.id === id)?.tier ?? "plus"),
+      tier: free ? "free" : explicitTier || staticTier || tierFromAccess || "plus",
       vision: entry.supportsImageUpload === true,
       webSearch: Array.isArray(entry.supportedTools) && entry.supportedTools.includes("WebSearch"),
       efforts,
     })
   }
+  const models = [...byId.values()]
   if (models.length === 0) return false
   catalogue = { at: now, models }
   catalogueFailureAt = 0
@@ -123,9 +135,20 @@ export function catalogueFallback(now = Date.now()) {
   return !catalogue || now - catalogue.at >= 600_000
 }
 
+// 付费可见集合 = 静态 PAID_MODELS（兜底）∪ live 目录里档位与权益匹配的条目。
+// 修前只看静态表：上游新上的付费模型（不在 PAID_MODELS 里）即使 accessTier 含 plus/pro，
+// 付费用户的 modelTable / definitionFor 也拿不到它 —— 列表里看不见、点名聊也 404。
 export function paidIdsFor(entitlements) {
   const tiers = new Set((entitlements ?? []).map((t) => String(t).toLowerCase()))
-  return PAID_MODELS.filter((m) => tiers.has(m.tier) || tiers.has("pro")).map((m) => m.id)
+  if (tiers.size === 0) return []
+  const grants = (tier) => tiers.has(String(tier).toLowerCase()) || tiers.has("pro")
+  const ids = new Set()
+  for (const def of PAID_MODELS) if (grants(def.tier)) ids.add(def.id)
+  for (const def of catalogue?.models ?? []) {
+    if (def.tier === "free") continue
+    if (grants(def.tier)) ids.add(def.id)
+  }
+  return [...ids]
 }
 
 export function modelTable({ paidIds = [] } = {}) {

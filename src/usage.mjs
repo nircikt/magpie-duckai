@@ -15,15 +15,29 @@ const WINDOW_LABEL = {
   month: "本月额度",
 }
 
+// 铁律：厂商报了 used 才给 used；没报必须省略 used（宿主会转成 null），绝不填 0——
+// 0 会被读成「额度已用尽」，宿主据此把账号排到耗尽队列首位。
+// 坑：Number(null) / Number("") / Number(false) 都是 0 且 Number.isFinite(0) 为 true，
+// 所以只看 isFinite 会把「没上报」误判成「已用 0%」。这里先看原始值的形状。
+export function percentUsedOf(value) {
+  if (value === null || value === undefined) return null
+  const type = typeof value
+  if (type === "boolean" || type === "object" || type === "function" || type === "symbol") return null
+  if (type === "string" && value.trim() === "") return null
+  const percent = Number(value)
+  return Number.isFinite(percent) ? percent : null
+}
+
 export function windowsOf(statusBody) {
   const raw = statusBody?.fixedCostWindowUsage?.windows
   if (!Array.isArray(raw) || raw.length === 0) return []
   return raw.map((entry) => {
     const id = String(entry?.id ?? entry?.label ?? "window")
-    const percent = Number(entry?.percentUsed)
+    const percent = percentUsedOf(entry?.percentUsed)
     return {
       name: WINDOW_LABEL[id] ?? id,
-      ...(Number.isFinite(percent) ? { used: percent } : { display: "已用额度未上报" }),
+      // percent === null（含 0 之外的所有「没报」形状）→ 只给 display，绝不写 used:0
+      ...(percent === null ? { display: "已用额度未上报" } : { used: percent }),
       ...(entry?.resetAt ? { resetsAt: String(entry.resetAt) } : {}),
       ...(WINDOW_SPAN[id] ? { span: WINDOW_SPAN[id] } : {}),
       ...(entry?.isBypassable === true ? { aside: true } : {}),

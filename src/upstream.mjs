@@ -19,8 +19,25 @@ let challengePromise = null
 // key = baseUrl | userAgent | effectiveProxy。同出口的多账号共享一条滚动链（正确）。
 const challengeManagers = new Map()
 const pendingManagers = new Map()
+// dispose 与「manager 创建中」竞态：创建完成时若世代已变，说明期间发生过 dispose，
+// 那个 manager 已作废，不能再 set 回缓存被后续请求命中。
+let challengeGeneration = 0
 let lastChatAt = 0
 let gapChain = Promise.resolve()
+
+// 调用方 signal 与本地超时叠加：只传 signal 会丢掉超时（上游静默挂死时钩子永不返回）。
+export function withTimeout(signal, ms) {
+  const timeout = AbortSignal.timeout(ms)
+  if (!signal) return timeout
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([signal, timeout])
+  const controller = new AbortController()
+  const onCallerAbort = () => controller.abort(signal.reason)
+  const onTimeout = () => controller.abort(timeout.reason)
+  if (signal.aborted) onCallerAbort()
+  else signal.addEventListener("abort", onCallerAbort, { once: true })
+  timeout.addEventListener("abort", onTimeout, { once: true })
+  return controller.signal
+}
 
 async function challengeModule() {
   challengePromise ??= import("./challenge.mjs").catch((error) => {
@@ -33,11 +50,14 @@ async function challengeModule() {
   return challengePromise
 }
 
-async function challengeFetchFor(fetchImpl) {
-  const explicit = String(process.env.DUCKAI_PROXY ?? "").trim()
-  if (!explicit) return fetchImpl
-  // 插件选项里显式配了代理时，宿主 fetch 的代理是启动时固化的，可能仍是旧出口；
-  // 挑战 GET 必须和 chat POST 走同一个出口，否则挑战会被另一个 IP 消费（418）。
+// 导出仅为离线回归测试：验证挑战 GET 与 chat POST 走同一出口。
+export async function challengeFetchFor(fetchImpl) {
+  // chat POST 走 cffiFetch → effectiveProxy()（DUCKAI_PROXY / HTTPS_PROXY / HTTP_PROXY）。
+  // 挑战 GET 必须走同一个出口：早先只在 DUCKAI_PROXY 显式设置时才包装，于是
+  // 「宿主只设了 HTTPS_PROXY」时装机环境挑战走直连/旧出口、chat 走代理，
+  // 挑战被另一个 IP 消费 → 418 循环。
+  const exit = effectiveProxy()
+  if (!exit) return fetchImpl
   return async (input, init = {}) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : String(input?.url ?? "")
     return cffiFetch({
@@ -46,7 +66,7 @@ async function challengeFetchFor(fetchImpl) {
       headers: init.headers,
       body: init.body,
       timeoutMs: STATUS_TIMEOUT_MS,
-      proxy: explicit,
+      proxy: exit,
       signal: init.signal,
     })
   }
@@ -58,6 +78,7 @@ export async function challengeManagerFor({ userAgent = UA, fetchImpl = fetch, b
   if (existing) return existing
   const pending = pendingManagers.get(key)
   if (pending) return pending
+  const generation = challengeGeneration
   const task = (async () => {
     const module = await challengeModule()
     const manager = new module.ChallengeManager({
@@ -66,7 +87,8 @@ export async function challengeManagerFor({ userAgent = UA, fetchImpl = fetch, b
       fetchImpl: await challengeFetchFor(fetchImpl),
       logger: { debug: () => {}, warn: () => {} },
     })
-    challengeManagers.set(key, manager)
+    if (generation === challengeGeneration) challengeManagers.set(key, manager)
+    else await manager.dispose?.().catch?.(() => {})
     return manager
   })().finally(() => pendingManagers.delete(key))
   pendingManagers.set(key, task)
@@ -78,10 +100,20 @@ export function invalidateChallenge(reason = "reset") {
 }
 
 export async function disposeChallenge() {
-  const managers = [...challengeManagers.values(), ...pendingManagers.values()]
+  challengeGeneration++
+  const managers = [...challengeManagers.values()]
+  const pending = [...pendingManagers.values()]
   challengeManagers.clear()
   pendingManagers.clear()
-  await Promise.all(managers.map((item) => Promise.resolve(item).then((m) => m.dispose?.().catch?.(() => {})).catch(() => {})))
+  // 先等在途创建落地（它们因世代变化不会回写缓存），再统一 dispose，避免僵尸 manager 留在内存里。
+  const created = await Promise.all(pending.map((item) => Promise.resolve(item).catch(() => null)))
+  for (const manager of [...managers, ...created]) {
+    try {
+      await manager?.dispose?.()
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 export function buildChatBody({ history, model, reasoningEffort = "", webSearch = false, image = false }) {
@@ -136,7 +168,22 @@ async function takeChatGap(signal) {
   const run = gapChain.then(async () => {
     if (signal?.aborted) throw new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
     const gap = MINIMUM_GAP_MS - (Date.now() - lastChatAt)
-    if (gap > 0) await new Promise((resolve) => setTimeout(resolve, gap))
+    if (gap > 0) {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (signal) signal.removeEventListener("abort", onAbort)
+          resolve()
+        }, gap)
+        const onAbort = () => {
+          clearTimeout(timer)
+          reject(new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest }))
+        }
+        if (signal) {
+          if (signal.aborted) onAbort()
+          else signal.addEventListener("abort", onAbort, { once: true })
+        }
+      })
+    }
     if (signal?.aborted) throw new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
     lastChatAt = Date.now()
   })
@@ -239,7 +286,7 @@ export async function listCatalogue({ statusBase = "https://duck.ai", fetchImpl 
   try {
     response = await fetchImpl(`${String(statusBase).replace(/\/+$/, "")}${MODELS_PATH}`, {
       headers: CATALOGUE_HEADERS,
-      signal: signal ?? AbortSignal.timeout(6_000),
+      signal: withTimeout(signal, 6_000),
     })
   } catch (error) {
     throw new ApiError(`读取模型目录失败：${String(error?.message ?? error).slice(0, 160)}`, {
@@ -271,7 +318,7 @@ export async function readStatus({ authorization, fetchImpl = fetch, chatBase = 
   const response = await fetchImpl(`${String(chatBase).replace(/\/+$/, "")}${STATUS_PATH}`, {
     method: "GET",
     headers: { ...STATUS_HEADERS, ...(authorization ? { authorization } : {}) },
-    signal: signal ?? AbortSignal.timeout(STATUS_TIMEOUT_MS),
+    signal: withTimeout(signal, STATUS_TIMEOUT_MS),
   })
   const text = await response.text()
   if (!response.ok) {
@@ -294,15 +341,36 @@ export async function refreshSubscriptionToken(refreshCookie, { fetchImpl = fetc
   const response = await fetchImpl(QUACK_TOKEN_URL, {
     method: "GET",
     headers: { accept: "application/json", "user-agent": UA, cookie: header, referer: "https://duck.ai/" },
-    signal,
+    signal: withTimeout(signal, 15_000),
   })
-  if (response.status === 401 || response.status === 403) {
+  if (response.status === 401) {
     throw new ApiError("refresh cookie 已失效，请重新登录", { status: 401, code: CODES.signInRequired, signIn: "expired" })
+  }
+  if (response.status === 403) {
+    // 403 不一定是凭据失效：出口 WAF/地区限制也回 403（多为 HTML）。只有 JSON 里明确鉴权错误才标 expired，
+    // 否则保留现有登录（kept），避免一次 WAF 抖动打死订阅账号。
+    const text = await response.text().catch(() => "")
+    const body = parseUpstreamBody(text)
+    const authish = /AUTH|TOKEN|SIGN|UNAUTHOR/i.test(body.type) || /refresh|token.*(expired|invalid|invalid.*token)|sign in/i.test(body.message)
+    if (authish) {
+      throw new ApiError("refresh cookie 已失效，请重新登录", { status: 401, code: CODES.signInRequired, signIn: "expired" })
+    }
+    throw new ApiError("刷新订阅 token 被出口/WAF 拒绝（HTTP 403），保留现有登录；换一条代理线路后重试。", {
+      status: 503,
+      code: CODES.upstreamUnavailable,
+      signIn: "kept",
+    })
   }
   if (!response.ok) throw new ApiError(`刷新订阅 token 失败：HTTP ${response.status}`, { status: 502, code: CODES.upstreamError })
   const json = await response.json().catch(() => null)
-  const access = json?.access_token
-  if (!access) throw new ApiError("刷新响应里没有 access_token", { status: 502, code: CODES.upstreamError })
+  // 归一化 + 校验：早先 `if (!access)` 会把 "   "（全空白）与数字 12345 当合法 token 落库，
+  // 结果是账号变成「空白 key 的订阅账号」——isAnonymous=false 但请求必被上游拒。
+  const rawAccess = json?.access_token
+  const access = typeof rawAccess === "string" ? rawAccess.replace(/^\s*bearer\s+/i, "").replace(/\s+/g, "") : ""
+  if (!access) throw new ApiError("刷新响应里没有可用的 access_token（缺失、非字符串或全空白）", { status: 502, code: CODES.upstreamError })
+  if (access.split(".").length !== 3) {
+    throw new ApiError("刷新响应里的 access_token 不是完整 JWT，已拒绝落库（保留现有登录）", { status: 502, code: CODES.upstreamError })
+  }
   const expiresIn = Number(json?.expires_in) || 14_400
   return { access, expires: Date.now() + expiresIn * 1000 }
 }

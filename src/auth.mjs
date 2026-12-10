@@ -49,8 +49,17 @@ export function paidIdsOf(meta) {
 }
 
 // 凭据读取：新账号落库为顶层 key（BUG#3 铁律），旧账号可能仍是 access；key 优先。
+// 粘贴入口五花八门：有人连 "Bearer " 一起复制，有人从终端复制带回折行换行/空格。
+// 不归一化会让两种粘贴方式产出两种 Authorization 头（其中一种上游必不认），
+// 含换行的 token 还会直接写坏 HTTP 头。
+export function normalizeToken(value) {
+  return String(value ?? "")
+    .replace(/^\s*bearer\s+/i, "")
+    .replace(/\s+/g, "")
+}
+
 export function accessOf(auth) {
-  return String(auth?.key || auth?.access || "")
+  return normalizeToken(auth?.key || auth?.access || "")
 }
 
 export function accountLabelOf(auth) {

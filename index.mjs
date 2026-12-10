@@ -27,7 +27,7 @@ import {
 } from "./src/models.mjs"
 import { buildHistory, textOfContent } from "./src/history.mjs"
 import { imageHistoryOf, imageResponseBody, readImageRequest } from "./src/images.mjs"
-import { accountLabelOf, accessOf, subscriptionMeta, subscriptionValid, statusOfAuth } from "./src/auth.mjs"
+import { accountLabelOf, accessOf, normalizeToken, subscriptionMeta, subscriptionValid, statusOfAuth } from "./src/auth.mjs"
 import { openChatStream, readStatus, refreshSubscriptionToken } from "./src/upstream.mjs"
 import { collectFrames, collectImages, completionOf, sseResponse, streamToOpenAI } from "./src/relay.mjs"
 import { checkinOf } from "./src/checkin.mjs"
@@ -108,6 +108,34 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
   const modelsFor = (auth) => {
     const info = statusOf(auth)
     return modelTable({ paidIds: info.paidIds })
+  }
+
+  // 额度卡片/签到面板刷新很勤，每次都打上游 /status 会白烧配额并可能撞 429：
+  // 成功缓存 60s、失败缓存 5s（与模型目录层同一套 TTL 思路）。
+  const STATUS_TTL_OK_MS = 60_000
+  const STATUS_TTL_FAIL_MS = 5_000
+  const statusCache = new Map() // 账号维度 -> { at, status }
+  const statusKeyOf = (auth) => `${accessOf(auth) || "anonymous"}|${auth?.uid ?? auth?.accountId ?? ""}`
+
+  const cachedStatus = async (auth, info, signal) => {
+    const key = statusKeyOf(auth)
+    const hit = statusCache.get(key)
+    if (hit) {
+      const ttl = hit.status?.ok ? STATUS_TTL_OK_MS : STATUS_TTL_FAIL_MS
+      if (Date.now() - hit.at < ttl) return hit.status
+    }
+    const status = await readStatus({
+      authorization: info.anonymous ? undefined : accessOf(auth),
+      chatBase,
+      fetchImpl,
+      signal,
+    }).catch((error) => ({ ok: false, status: 503, message: String(error?.message ?? error) }))
+    statusCache.set(key, { at: Date.now(), status })
+    // 多账号 + 反复换代理时别把缓存撑大：只留最近 32 条。
+    if (statusCache.size > 32) {
+      for (const stale of [...statusCache.keys()].slice(0, statusCache.size - 32)) statusCache.delete(stale)
+    }
+    return status
   }
 
   const actions = () => [
@@ -247,7 +275,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
             cancelUpstream()
           }
         })(),
-        { signal },
+        { signal, onCancel: cancelUpstream },
       )
       if (collected.empty) {
         return errorResponse(
@@ -332,7 +360,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
             cancelUpstream()
           }
         })(),
-        { signal },
+        { signal, onCancel: cancelUpstream },
       )
       if (collected.images.length === 0) {
         return errorResponse(
@@ -405,7 +433,8 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
               key: "accessToken",
               message:
                 "duck.ai 的 access token（登录 duck.ai 后在 DevTools → Network 找 /duckchat/v1/ 请求的 Authorization: Bearer，复制 JWT 部分）",
-              validate: (value) => (String(value ?? "").trim().split(".").length >= 2 ? undefined : "需要形如 xxx.yyy.zzz 的 JWT"),
+              validate: (value) =>
+                normalizeToken(value).split(".").length === 3 ? undefined : "需要形如 xxx.yyy.zzz 的完整 JWT（可连 Bearer 一起粘贴，会自动清理）",
             },
             {
               type: "password",
@@ -414,7 +443,8 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
             },
           ],
           async authorize(inputs = {}) {
-            const token = String(inputs.accessToken ?? "").trim()
+            // 归一化：剥 "Bearer " 前缀、去掉折行带进来的换行/空格，只留裸 JWT。
+            const token = normalizeToken(inputs.accessToken)
             const meta = subscriptionMeta(token)
             if (!subscriptionValid(meta)) {
               return { type: "failed", error: "token 无效、已过期，或不含 Duck.ai Plus/Pro 权益" }
@@ -451,12 +481,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
       async usage(getAuth, _provider, { signal } = {}) {
         const auth = await activeAuth(getAuth)
         const info = statusOf(auth)
-        const status = await readStatus({
-          authorization: info.anonymous ? undefined : accessOf(auth),
-          chatBase,
-          fetchImpl,
-          signal,
-        }).catch((error) => ({ ok: false, status: 503, message: String(error?.message ?? error) }))
+        const status = await cachedStatus(auth, info, signal)
 
         const table = modelTable({ paidIds: info.paidIds })
         const freeCount = Object.values(table).filter((model) => model.free).length
@@ -476,12 +501,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
       async checkin(getAuth, _provider, { signal } = {}) {
         const auth = await activeAuth(getAuth)
         const info = statusOf(auth)
-        const status = await readStatus({
-          authorization: info.anonymous ? undefined : accessOf(auth),
-          chatBase,
-          fetchImpl,
-          signal,
-        }).catch((error) => ({ ok: false, status: 503, message: String(error?.message ?? error) }))
+        const status = await cachedStatus(auth, info, signal)
         return checkinOf({ auth, status })
       },
 

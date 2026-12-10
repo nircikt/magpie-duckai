@@ -10,6 +10,15 @@ import json
 import sys
 
 
+def _force_utf8() -> None:
+    # 管道 stdin 在无 PYTHONUTF8 的 zh-CN 机器上默认 gbk，会把 UTF-8 中文请求体解码坏（BUG：JSON 解析失败）。
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def write(data: bytes) -> None:
     sys.stdout.buffer.write(data)
     sys.stdout.buffer.flush()
@@ -20,6 +29,7 @@ def fail(rid, message: str) -> None:
 
 
 def main() -> None:
+    _force_utf8()
     try:
         from curl_cffi import requests as creq
     except Exception as exc:  # noqa: BLE001
@@ -39,14 +49,23 @@ def main() -> None:
             fail(None, f"请求不是合法 JSON：{exc}")
             continue
 
-        rid = req.get("id")
-        impersonate = req.get("impersonate", "chrome136")
-        proxy = req.get("proxy") or None
-        timeout = req.get("timeout", 300)
-        method = str(req.get("method") or "POST").upper()
+        # 合法 JSON 但不是对象（[]、"x"、5）时 req.get 会 AttributeError 崩掉整个常驻 worker。
+        if not isinstance(req, dict):
+            fail(None, "请求 JSON 必须是对象")
+            continue
+
         meta_sent = False
         resp = None
+        rid = None
         try:
+            rid = req.get("id")
+            impersonate = req.get("impersonate", "chrome136")
+            proxy = req.get("proxy") or None
+            timeout = req.get("timeout", 300)
+            method = str(req.get("method") or "POST").upper()
+            url = req.get("url")
+            if not url or not isinstance(url, str):
+                raise ValueError("请求缺少合法 url")
             key = (impersonate, proxy)
             if session is None or sess_key != key:
                 if session is not None:
@@ -58,7 +77,7 @@ def main() -> None:
                 sess_key = key
             resp = session.request(
                 method,
-                req["url"],
+                url,
                 headers=req.get("headers", {}),
                 data=None if method in ("GET", "HEAD") else req.get("body", ""),
                 timeout=timeout,

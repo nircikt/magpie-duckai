@@ -1,14 +1,38 @@
 // 每日签到：确认当日额度已刷新（Duck.ai 的额度在 UTC 0 点重置），并记连续天数。
-import { accessOf } from "./auth.mjs"
+import { createHash } from "node:crypto"
+
+import { accessOf, decodeJwtPayload, isAnonymous } from "./auth.mjs"
 import { claimToday, nextUtcMidnight, readRecord, utcDay } from "./state.mjs"
+import { percentUsedOf } from "./usage.mjs"
+
+// 签到键优先级：uid → accountId → JWT payload 里的稳定标识（email/sub 等）→ access 全串的短哈希。
+// 绝不能取 access 前 24 字符：RS256 JWT 的 header 段是固定的，前 24 字符全是
+// "eyJhbGciOiJSUzI1NiIsInR5"，两个不同邮箱的账号会拿到同一个键（实测 B 读到 A 的签到记录）。
+const JWT_IDENTITY_FIELDS = ["email", "sub", "uid", "accountId", "account_id", "name"]
+
+function jwtIdentity(access) {
+  const payload = decodeJwtPayload(access)
+  if (!payload) return ""
+  for (const field of JWT_IDENTITY_FIELDS) {
+    const value = String(payload[field] ?? "").trim()
+    if (value) return value
+  }
+  return ""
+}
+
+// 没有 JWT 可解时的兜底：全串 sha256 取前 16 hex（稳定、且不同凭据必然不同键）。
+function shortHash(value) {
+  return createHash("sha256").update(String(value)).digest("hex").slice(0, 16)
+}
 
 export function checkinKey(auth) {
-  return (
-    String(auth?.uid ?? "").trim() ||
-    String(auth?.accountId ?? "").trim() ||
-    accessOf(auth).slice(0, 24) ||
-    "duckai"
-  )
+  const uid = String(auth?.uid ?? "").trim()
+  if (uid) return uid
+  const accountId = String(auth?.accountId ?? "").trim()
+  if (accountId) return accountId
+  const access = accessOf(auth)
+  if (!access) return "duckai"
+  return jwtIdentity(access) || shortHash(access)
 }
 
 export function describeStatus(status) {
@@ -16,7 +40,12 @@ export function describeStatus(status) {
   const windows = status.body?.fixedCostWindowUsage?.windows
   if (Array.isArray(windows) && windows.length > 0) {
     const day = windows.find((w) => String(w?.id ?? "") === "day")
-    if (day && Number.isFinite(Number(day.percentUsed))) return `今日额度已用 ${Math.round(Number(day.percentUsed))}%`
+    if (day) {
+      const percent = percentUsedOf(day.percentUsed)
+      // 厂商没上报比例时不能说「已用 0%」：百分比缺失会被读成「额度全新」或「已用尽」，两个结论都错。
+      if (percent === null) return "今日额度：上游未上报已用比例"
+      return `今日额度已用 ${Math.round(percent)}%`
+    }
   }
   return "额度通道正常"
 }
@@ -30,7 +59,10 @@ export async function checkinOf({ auth, status, now = new Date() }) {
     if (status?.status === 429) {
       return { outcome: "failed", message, until: nextUtcMidnight(now).toISOString() }
     }
-    if (status?.status === 401 && !auth?.anonymous) {
+    // 与 usage 层同一判据：只有「上游明确说需要重新登录」+ 非匿名通道才算登录失效。
+    // 匿名账号（access 为空或 "anonymous"）根本没有登录态，它的 401 来自 WAF/挑战失败，
+    // 报「登录已失效」会引导用户去重登一个不存在登录态的通道；没有 code 的 401 同理不判失效。
+    if (status?.status === 401 && status?.code === "sign_in_required" && !isAnonymous(auth)) {
       return { outcome: "failed", message: `登录已失效：${message}`, until: nextUtcMidnight(now).toISOString() }
     }
     return { outcome: "failed", message, until: new Date(now.getTime() + 30 * 60_000).toISOString() }

@@ -73,15 +73,32 @@ export function errorResponse(status, code, message, headers = {}) {
 export function errorFrame(error) {
   const mapped = asApiError(error)
   const status = Number(mapped.status) || 502
+  const code = mapped.code || (status >= 500 ? CODES.upstreamUnavailable : CODES.upstreamError)
   const payload = {
     error: {
       message: mapped.message,
-      type: "upstream_error",
-      code: mapped.code || (status >= 500 ? CODES.upstreamUnavailable : CODES.upstreamError),
+      // 与非流式 errorResponse 用同一套 type 映射：早先硬编码 "upstream_error"，
+      // 于是流式 429/401 在网关侧看不出是限流还是登录失效，只能按通用上游错误重试。
+      type: errorTypeOf(status, code),
+      code,
       status,
     },
   }
   return `data: ${JSON.stringify(payload)}\n\n`
+}
+
+// 嵌套信封：{error:{type,message}} / {data:{type,message}} —— 向内找第一个自带 type/message 的对象。
+function envelopeOf(json) {
+  let node = json
+  for (let depth = 0; depth < 4; depth++) {
+    if (!node || typeof node !== "object" || Array.isArray(node)) break
+    if (typeof node.type === "string" || typeof node.message === "string") return node
+    const next =
+      node.error && typeof node.error === "object" ? node.error : node.data && typeof node.data === "object" ? node.data : null
+    if (!next) break
+    node = next
+  }
+  return json
 }
 
 export function parseUpstreamBody(text) {
@@ -95,23 +112,49 @@ export function parseUpstreamBody(text) {
   } catch {
     return { ...empty, raw, message: raw.slice(0, 400) }
   }
-  // 上游偶尔回数组信封（[{type,...}]）：取第一个可用对象，避免类型丢失误判成 502。
-  if (Array.isArray(json)) json = json.find((item) => item && typeof item === "object") ?? null
+  // 上游偶尔回数组信封（[{type,...}]）、数组套数组、或数组里塞 JSON 字符串（可能带 BOM）：
+  // 逐层取第一个可用对象，避免类型丢失被误判成 502 通用错误。
+  for (let depth = 0; Array.isArray(json) && depth < 4; depth++) {
+    const objectItem = json.find((item) => item && typeof item === "object")
+    if (objectItem) {
+      json = objectItem
+      continue
+    }
+    const textItem = json.find((item) => typeof item === "string" && item.trim().replace(/^\uFEFF/, "").startsWith("{"))
+    if (!textItem) {
+      json = null
+      break
+    }
+    try {
+      json = JSON.parse(textItem.trim().replace(/^\uFEFF/, ""))
+    } catch {
+      json = null
+      break
+    }
+  }
   if (!json || typeof json !== "object") return { ...empty, raw }
+  const env = envelopeOf(json)
   const message =
     (typeof json.error === "string" && json.error) ||
     (typeof json.error?.message === "string" && json.error.message) ||
     (typeof json.message === "string" && json.message) ||
     (typeof json.detail === "string" && json.detail) ||
     (typeof json.reason === "string" && json.reason) ||
+    (typeof env.message === "string" && env.message) ||
+    (typeof env.detail === "string" && env.detail) ||
+    (typeof env.reason === "string" && env.reason) ||
     ""
   return {
     raw,
-    type: typeof json.type === "string" ? json.type : "",
-    status: Number(json.status) || 0,
+    type: typeof json.type === "string" ? json.type : typeof env.type === "string" ? env.type : "",
+    status: Number(json.status) || Number(env.status) || 0,
     message,
-    code: (typeof json.code === "string" && json.code) || (typeof json.error?.code === "string" && json.error.code) || "",
-    overrideCode: String(json.overrideCode ?? ""),
+    code:
+      (typeof json.code === "string" && json.code) ||
+      (typeof json.error?.code === "string" && json.error.code) ||
+      (typeof env.code === "string" && env.code) ||
+      "",
+    overrideCode: String(json.overrideCode ?? env.overrideCode ?? ""),
     json,
   }
 }
@@ -219,12 +262,32 @@ export function classifyUpstream(status, text, { model = "" } = {}) {
       message: `上游这一轮没有产出可用回答：${detail}。重试一次通常就好。`,
     }
   }
-  if (status === 401 || status === 403) {
+  if (status === 401) {
     return {
       status: 403,
       code: CODES.signInRequired,
       signIn: "expired",
       message: `上游拒绝了当前身份：${detail}。订阅账号请重新登录；匿名账号换条线路即可。`,
+    }
+  }
+  if (status === 403) {
+    // 403 多为出口 WAF/地区限制（HTML 页、无业务 type），不是登录失效；只有明确鉴权类 JSON 才标 expired，
+    // 否则 kept + 503，避免一次 WAF 抖动打死账号（A5/A6）。
+    const authish = /AUTH|TOKEN|SIGN|UNAUTHOR/i.test(type)
+    if (authish) {
+      return {
+        status: 403,
+        code: CODES.signInRequired,
+        signIn: "expired",
+        message: `上游拒绝了当前身份：${detail}。订阅账号请重新登录。`,
+      }
+    }
+    return {
+      status: 503,
+      code: CODES.upstreamUnavailable,
+      retryHint: "upstream",
+      signIn: "kept",
+      message: `上游 403（多为出口 WAF/地区限制，非登录失效）：${detail}。换一条代理线路重试；现有登录保持有效。`,
     }
   }
   if (status === 400 || status === 413) {

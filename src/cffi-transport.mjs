@@ -163,7 +163,11 @@ async function readLine(channel) {
     const newline = buffer.indexOf("\n")
     if (newline >= 0) return { line: buffer.subarray(0, newline).toString("utf8"), rest: buffer.subarray(newline + 1) }
     const chunk = await channel.read()
-    if (!chunk) throw new Error("curl_cffi 传输进程没有回应（确认已安装：pip install curl_cffi）")
+    if (!chunk) {
+      // 超时/取消的 kill 会带 ApiError(504/499)：保留原始 status/code，别误诊成「依赖缺失」。
+      if (channel.failure) throw channel.failure
+      throw new Error("curl_cffi 传输进程没有回应（确认已安装：pip install curl_cffi）")
+    }
     buffer = Buffer.concat([buffer, chunk])
   }
 }
@@ -175,54 +179,100 @@ function writeLine(stdin, text) {
 }
 
 class Worker {
-  constructor(argv, key) {
+  constructor(argv, key, spawnImpl = spawn) {
     this.argv = argv
     this.key = key
+    this.spawnImpl = spawnImpl
     this.proc = null
     this.channel = null
     this.queue = []
     this.busy = false
     this.dead = true
+    this.closed = false
     this.reapTimer = null
   }
 
   ensureProc() {
+    if (this.closed) throw new Error("curl_cffi 传输已关闭")
     if (this.proc && !this.dead) return
-    this.proc = spawn(this.argv[0], [...this.argv.slice(1), "-u", SCRIPT], {
+    const proc = this.spawnImpl(this.argv[0], [...this.argv.slice(1), "-u", SCRIPT], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      // 管道 stdin 在无 PYTHONUTF8 的 zh-CN 机器上按 gbk 解码，会把 UTF-8 中文请求体解坏。
+      env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
     })
-    this.proc.on("error", () => {
+    // kill() 时正在提交的异步写会在 stdin 上派发 EOF/ECONNRESET；不挂监听就冒泡成 uncaughtException 崩宿主。
+    proc.stdin?.on("error", () => {})
+    proc.stderr?.on("error", () => {})
+    proc.on("error", () => {
       this.dead = true
     })
-    this.proc.stderr.resume()
-    this.channel = channelOf(this.proc.stdout)
+    proc.stderr?.resume?.()
+    const channel = channelOf(proc.stdout)
+    proc.on("exit", (code, exitSignal) => {
+      this.dead = true
+      // 进程自然/外部死亡（curl_cffi C 层崩溃、OOM、外部 taskkill）只触发 stdout end：
+      // 残余 pending 会被当成完整正文收尾成「截断的 200」。非零退出直接给 channel 打失败原因。
+      if (this.channel === channel && code !== 0 && channel.failure == null) {
+        channel.abort(
+          new ApiError(`curl_cffi 传输进程异常退出（code=${code ?? "null"} signal=${exitSignal ?? "-"}）`, {
+            status: 502,
+            code: CODES.upstreamError,
+          }),
+        )
+      }
+      if (this.proc === proc) {
+        this.proc = null
+        this.channel = null
+      }
+    })
+    this.proc = proc
+    this.channel = channel
     this.dead = false
-    this.busy = false
+    // 注意：这里绝不重置 this.busy。busy 只由 pump()/finishTask() 管理——
+    // 重建进程时清 busy 会让第二个请求在第一个还挂在 writeLine/readLine 时并发跑，
+    // 两个任务共用一条 stdin/stdout 且 channelOf 只有一个 wake 槽 → 响应串线 + 永久丢唤醒。
   }
 
   kill(reason = new Error("worker killed")) {
     this.dead = true
-    this.channel?.abort(reason)
+    // 先摘掉 proc/channel 引用再 kill：进程 exit 事件是同步派发的，
+    // 否则 exit 处理器会用通用原因覆盖掉本次的 499/504 ApiError。
+    const channel = this.channel
+    const proc = this.proc
+    this.proc = null
+    this.channel = null
+    channel?.abort(reason)
     try {
-      this.proc?.kill()
+      proc?.kill?.()
     } catch {
       /* ignore */
     }
-    this.proc = null
-    this.channel = null
     clearTimeout(this.reapTimer)
     this.reapTimer = null
   }
 
   request(params) {
     return new Promise((resolve, reject) => {
+      if (this.closed) {
+        reject(new Error("curl_cffi 传输已关闭"))
+        return
+      }
       this.queue.push({ params, resolve, reject })
       this.pump()
     })
   }
 
+  drain(error) {
+    const queued = this.queue.splice(0)
+    for (const task of queued) task.reject(error)
+  }
+
   pump() {
+    if (this.closed) {
+      this.drain(new Error("curl_cffi 传输已关闭"))
+      return
+    }
     if (this.busy) return
     const task = this.queue.shift()
     if (!task) {
@@ -243,7 +293,18 @@ class Worker {
 
   finishTask() {
     this.busy = false
+    if (this.closed) {
+      this.drain(new Error("curl_cffi 传输已关闭"))
+      return
+    }
     this.pump()
+  }
+
+  // dispose 语义：关掉后既不 respawn，也不让排队任务在「未跟踪」的新 worker 上偷偷跑完。
+  close() {
+    this.closed = true
+    this.drain(new Error("curl_cffi 传输已关闭"))
+    this.kill()
   }
 
   async runTask(task) {
@@ -291,7 +352,10 @@ class Worker {
         this.kill(new ApiError(`等待上游响应头超时（${timeoutMs}ms）`, { status: 504, code: CODES.upstreamTimeout }))
       }, timeoutMs)
       handshakeTimer.unref?.()
-      let totalTimer = handshakeTimer
+      // 必须赋给外层 totalTimer：早先用 let 新建内层同名变量，cleanup() 清的永远是 undefined，
+      // 于是握手前失败（meta.error / readLine / writeLine / abort）泄漏的定时器会在 timeoutMs 后
+      // kill() 掉此时正在服务下一个请求的 worker。
+      totalTimer = handshakeTimer
       armIdle()
 
       await writeLine(
@@ -311,51 +375,87 @@ class Worker {
       totalTimer = undefined
 
       const channel = this.channel
+      if (!channel) throw new Error("curl_cffi 传输通道已关闭")
       let pending = Buffer.from(rest)
       const endMarker = Buffer.from(`\n__END_${meta.id ?? id}__\n`)
       const self = this
       let finished = false
+      let sawEndMarker = false
       const finish = () => {
         if (finished) return
         finished = true
         cleanup()
         self.finishTask()
       }
+      const failStream = (controller, error) => {
+        if (pending.length > 0) {
+          try {
+            controller.enqueue(new Uint8Array(pending))
+          } catch {
+            /* 已关闭/已出错 */
+          }
+          pending = Buffer.alloc(0)
+        }
+        try {
+          controller.error(error)
+        } catch {
+          /* ignore */
+        }
+        // 帧协议已错位或进程已死：丢掉这个 worker，别让下一个请求接着读脏缓冲。
+        self.kill(error)
+        finish()
+      }
       const stream = new ReadableStream({
         async pull(controller) {
           clearTimeout(firstPullTimer)
           firstPullTimer = undefined
-          for (;;) {
-            const index = pending.indexOf(endMarker)
-            if (index >= 0) {
-              if (index > 0) controller.enqueue(new Uint8Array(pending.subarray(0, index)))
-              pending = pending.subarray(index + endMarker.length)
-              controller.close()
-              finish()
-              return
-            }
-            const hold = Math.max(0, pending.length - (endMarker.length - 1))
-            if (hold > 0) {
-              controller.enqueue(new Uint8Array(pending.subarray(0, hold)))
-              pending = pending.subarray(hold)
-            }
-            const chunk = await channel.read()
-            if (!chunk) {
-              if (channel.failure) {
-                if (pending.length > 0) controller.enqueue(new Uint8Array(pending))
-                controller.error(channel.failure)
+          try {
+            for (;;) {
+              const index = pending.indexOf(endMarker)
+              if (index >= 0) {
+                if (index > 0) controller.enqueue(new Uint8Array(pending.subarray(0, index)))
+                pending = pending.subarray(index + endMarker.length)
+                sawEndMarker = true
+                controller.close()
                 finish()
                 return
               }
-              if (pending.length > 0) {
-                controller.enqueue(new Uint8Array(pending))
-                pending = Buffer.alloc(0)
+              const hold = Math.max(0, pending.length - (endMarker.length - 1))
+              if (hold > 0) {
+                controller.enqueue(new Uint8Array(pending.subarray(0, hold)))
+                pending = pending.subarray(hold)
               }
-              controller.close()
-              finish()
-              return
+              const chunk = await channel.read()
+              if (!chunk) {
+                if (channel.failure) {
+                  failStream(controller, channel.failure)
+                  return
+                }
+                if (pending.length > 0) {
+                  controller.enqueue(new Uint8Array(pending))
+                  pending = Buffer.alloc(0)
+                }
+                // 进程正常收尾但没写出 __END_<id>__：这是截断，不能当完整 200 交给调用方。
+                if (!sawEndMarker) {
+                  failStream(
+                    controller,
+                    new ApiError("curl_cffi 传输提前结束（缺少响应终止标记），正文被截断", {
+                      status: 502,
+                      code: CODES.upstreamError,
+                    }),
+                  )
+                  return
+                }
+                controller.close()
+                finish()
+                return
+              }
+              pending = Buffer.concat([pending, chunk])
             }
-            pending = Buffer.concat([pending, chunk])
+          } catch (error) {
+            // pull 里任何异常（channel 被置 null 的 TypeError 等）都必须收尾，
+            // 否则 finishTask 永不执行 → busy 永久 true → 该出口后续请求全部排队挂死。
+            failStream(controller, error)
           }
         },
         cancel() {
@@ -369,10 +469,23 @@ class Worker {
 
       // 调用方拿到 Response 后一直不读 body 时，不能永久占住 busy；60s 后主动取消。
       firstPullTimer = setTimeout(() => {
+        const reason = new ApiError(`响应体长时间未被读取（${RAW_IDLE_MS}ms），已释放传输通道`, {
+          status: 504,
+          code: CODES.upstreamTimeout,
+        })
+        // 流被 getReader() 锁定后 stream.cancel() 会 reject(TypeError)，
+        // 早先被 catch 吞掉 → busy 永挂、该出口后续请求全排队。锁定时改为让 pull 以错误收尾。
         try {
-          stream.cancel().catch?.(() => {})
+          if (!stream.locked) stream.cancel(reason).catch?.(() => {})
+          else channel.abort(reason)
         } catch {
-          /* ignore */
+          channel.abort(reason)
+        }
+        if (!finished) {
+          finished = true
+          cleanup()
+          self.kill(reason)
+          self.finishTask()
         }
       }, RAW_IDLE_MS)
       firstPullTimer.unref?.()
@@ -395,7 +508,7 @@ class Worker {
       })
     } catch (error) {
       cleanup()
-      this.kill()
+      this.kill(error)
       reject(signal?.aborted ? Object.assign(new Error("请求已被取消"), { name: "AbortError" }) : error)
       this.finishTask()
     }
@@ -422,14 +535,22 @@ export async function cffiFetch({ url, method = "POST", headers, body, timeoutMs
   try {
     return await worker.request({ url, method, headers, body, timeoutMs, impersonate, proxy: effProxy, signal })
   } catch (error) {
-    if (/curl_cffi|ENOENT|spawn/i.test(String(error?.message ?? error))) resolved = null
+    // 只有「解释器/依赖真的不可用」才清缓存重探；上游超时消息里也含 curl_cffi 字样，
+    // 早先的正则会把每次 504 都当成依赖缺失 → 下个请求重新探测解释器（性能抖动）。
+    if (error?.code === "ENOENT" || /ENOENT|spawn|找不到可用的 python|pip install curl_cffi/i.test(String(error?.message ?? error))) {
+      resolved = null
+    }
     throw error
   }
 }
 
 export function closeTransport() {
-  for (const worker of workers.values()) worker.kill()
+  // 排队中的任务必须被拒绝、且不允许在旧 Worker 上 respawn 出「未跟踪」的 python 进程。
+  for (const worker of workers.values()) worker.close()
   workers.clear()
 }
 
 export const TRANSPORT_ARCH = "curl_cffi-persistent-worker-session-reuse"
+
+// 离线回归测试注入假进程用（正常路径永远走 node:child_process 的 spawn）。
+export const __testables = { Worker, channelOf, readLine, SCRIPT }

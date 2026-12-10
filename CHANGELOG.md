@@ -1,3 +1,55 @@
+# 1.1.3
+
+四轮全面自检修复（**134 单测全绿** + check 5/5 + 真上游 3 条并发 chat 全 200 且正文精确匹配）。本轮 24 项确认 bug，重点是**并发**与**静默数据损坏**两类——单条请求永远是绿的，只有并行/异常退出/背压/畸形输入才暴露。
+
+**传输层（网关并发故障的真因）**
+
+- **P0 并发串线**：`ensureProc()` 重建进程时重置 `busy`，两个请求同时跑在同一条 stdin/stdout 上，而 `channelOf` 只有一个 wake 槽 → 响应互串 + 永久丢唤醒（实测 `reqA` 超时而 `reqB` 拿到 A 的正文；网关侧表现为并行两条必坏一条：120s 挂死或 503「传输层元数据行异常：`data: [DONE]`」）。现在 `busy` 只归 `pump()`/`finishTask()` 管，重建进程绝不清。
+- **P0 定时器泄漏误杀下一请求**：`runTask` 内层 `let totalTimer = handshakeTimer` 遮蔽了外层清定时器用的引用，旧握手定时器活下来杀掉**下一个**请求的进程（实测第二个请求 +1055ms 失败）。改为赋值不重声明，`finally` 统一清。
+- **P0 截断的 200**：进程崩溃、被 kill 或缺 `__END_<id>__` 标记时，残余 pending 被当成完整正文收尾 → 静默返回被截断的 200。现在按请求跟踪 `sawEndMarker`，非零退出（新增 `proc.on("exit")`）打 502「异常退出」，干净 EOF 缺标记打 502「正文被截断」，`pull` 抛异常走同一条 `failStream()`。
+- **P0 错误语义被吞**：`readLine` 一律抛「没有回应（确认已安装：pip install curl_cffi）」，把 504/408 误报成缺依赖。现在 `channel.failure` 存在时原样抛出。
+- **P0 kill 崩宿主**：`kill()` 时正在提交的异步写在 stdin 上派发 EOF/ECONNRESET，无监听即冒泡成 `uncaughtException`。现在 stdin/stderr 挂空监听；`kill()` 先摘 `proc/channel` 引用再杀，避免同步 exit 事件用通用原因覆盖掉 499/504 的 `ApiError`。
+- **P0 dispose 后偷跑**：`closeTransport()` 只清 Map，排队任务会在未跟踪的新 worker 上跑完（实测 dispose 后仍留 2 个 python 子进程）。新增 `closed` 标志 + `close()`/`drain()`：排队全拒、不再 respawn。
+- **P0 一个畸形请求杀整个常驻 worker**：Python 端 `json.loads` 之后无类型校验，`req` 是数组时 `AttributeError` 直接退出（后续所有请求都得重建进程）。现在校验 `isinstance(req, dict)`、`url` 必须是非空字符串，所有 `req.get` 移进 `try`。
+- **P1 中文请求体被 gbk 毁掉**：管道 stdin 在无 `PYTHONUTF8` 的 zh-CN 机器上按 gbk 解码 UTF-8 中文（实测中文不完整）。spawn 注入 `PYTHONUTF8=1`/`PYTHONIOENCODING=utf-8`，Python 侧再加 `_force_utf8()` 重配 stdin/stdout/stderr。
+- **P1 locked 流释放不掉**：`firstPullTimer` 对已被 `getReader()` 锁住的流调 `stream.cancel()` 会 TypeError 被吞 → `busy` 永挂。改走 `channel.abort` 兜底并补 `kill + finishTask`。
+
+**转发层**
+
+- **P0 帧尾残留不走行解析**：流末尾残留字节直接当正文产出 → 泄漏 `data:` 前缀、多追加一个换行。现在 tail 复用主循环的行解析（`data:` 前缀剥掉、多行拼接、`event|id|retry|:` 忽略、末尾 `dataLines` 收尾）。
+- **P0 无锚标记剥离吃正文**：`stripMarkers` 在任意位置匹配，正文里合法出现的字面 `[PING]`/`[CHAT_TITLE:x]`/`[DONE]` 会被吃掉甚至提前终止。新增 `TAIL_MARKERS`/`splitTailMarkers`，**只剥帧尾连续段**；`readFrame` 的 JSON assistant 分支不再对 content/reasoning 做无锚剥离。
+- **P0 reasoning-only 被判空回答**：只有思考、无正文时 `empty=true` → 非流式 502、流式却 200，自相矛盾。判据改为 `content` 与 `thought` 都空。
+- **P0 背压停顿误抛 504**：看门狗把「已过期」做成粘滞标志，消费方合法停顿后立即可得的帧仍被判上游挂死。重写为 `lastRealAt` 截止期模型 + 每轮局部 `expired` + 每轮 `clearTimeout`。
+- **P1 挂死源不释放**：非流式/生图路径没传 `onCancel`，看门狗超时后上游连接不取消。现在 `collectFrames`/`collectImages` 透传 `onCancel`（并支持可选 `idleMs`），超时先 `onCancel?.()` 再抛 504，`finally` 里 `iterator.return()` 用 1s `Promise.race` 兜底。
+
+**上游/错误层**
+
+- **P0 挑战与 chat 出口分裂**：挑战 GET 只看 `DUCKAI_PROXY`，chat 走 `effectiveProxy()`（含 `HTTPS_PROXY`）→ 只设 `HTTPS_PROXY` 时挑战被另一个 IP 消费，418 循环。统一用 `effectiveProxy()`。
+- **P1 dispose 竞态留僵尸 manager**：`disposeChallenge()` 与「manager 创建中」竞态：创建完成后仍 `set` 回缓存被后续命中。新增世代计数，作废实例不回写并就地 dispose；`disposeChallenge` 先等在途创建落地再统一 dispose。
+- **P1 空白 token 落库**：`refreshSubscriptionToken` 的 `if (!access)` 把 `"   "` 与数字 `12345` 当合法 access_token 落库，账号变成「空白 key 的订阅账号」。现在归一化（剥 `Bearer`/空白）并拒绝空串/非字符串/非三段 JWT（不落库、保留现有登录）。
+- **P2 嵌套信封丢类型**：`{error:{type,message}}` 只读顶层 → 误判成 502 通用错误。`parseUpstreamBody` 支持嵌套信封、数组套数组、数组内带 BOM 的 JSON 字符串。
+- **P2 流式错误 type 硬编码**：`errorFrame` 固定 `type:"upstream_error"`，429/401 在网关侧看不出是限流还是登录失效。改用 `errorTypeOf(status, code)`，与非流式 `errorResponse` 同源。
+
+**状态层**
+
+- **P0 孤立代理毁请求体**：`clipText` 按 UTF-16 码元切，emoji 长文本切出孤立代理 → `JSON.stringify(history)` 带 lone escape，Python `encode("utf-8")` 必炸。改为代理对安全裁剪（全档 max 验证）。
+- **P0 历史预算白丢 41078 字符**：`mergeAdjacent` 把 40×1500 的连续 user 合成 1 条再整体裁到 19000（总预算 60000）。上游实测接受多条独立 user，故不再合并相邻同角色，裁剪改为「整条丢最早轮次」，`characters` 打满 60000。
+- **P0 谎报 used:0**：`percentUsed` 为 `null`/`""`/`false`/缺字段时输出 `used:0`。现在厂商未上报就**不给 `used` 键**（真报 0% 时保留），`describeStatus` 给中性文案。
+- **P0 签到账本丢数据**：read-modify-write 非原子且无锁 → 两进程各写 150 个 key 只剩 61/300；坏 JSON 被静默当空账本（streak 归 1、无副本）。改 tmp+rename 原子写 + best-effort 文件锁（锁龄 >5s 视为崩溃残留直接抢）+ save 前重读 merge + 坏文件改名 `.corrupt-<ts>-<pid>` 保留原文。实测 300/300 落盘、349ms。
+- **P1 目录重复 id**：`adoptCatalogue` 后写覆盖导致 `modelTable` 与 `definitionFor` 不同源 →「列表里有、对话 404」。按 id 去重并统一 tier 推导。
+- **P1 live 付费模型不可选**：`paidIdsFor` 只认静态表，上游新上的付费模型订阅账号也选不到。并入 live 目录，静态表仍作兜底。
+- **P1 匿名账号误报登录失效**：匿名通道 401 也报「登录已失效」。`checkinOf` 用 `isAnonymous` 区分，只有订阅账号 401+`sign_in_required` 才判失效。
+- **P1 签到记录互串**：`checkinKey` 取 JWT 前 24 字符，而 duck.ai 所有 token 同 header（`eyJhbGciOiJSUzI1NiIsInR5`）→ 多账号共用一条签到记录。改取 payload 的 `email`/`sub`，非 JWT 走 sha256 短哈希。
+
+**入口/凭据**
+
+- **P1 status 每卡片打 3 次上游**：`usage()` 与 `checkin()` 各自独立请求 `/status`。新增 `cachedStatus()`（成功 60s / 失败 5s TTL，上限 32 条）共用。
+- **P2 token 输入不清理**：粘贴 `Bearer xxx.yyy.zzz` 或带折行空白的 JWT 会原样落库。`validate` 与 `authorize` 统一走 `normalizeToken()`。
+
+**刻意不改**（记录在案）：未知 `field:` 形式的 SSE 行仍按文本产出（duck.ai 只发 `data:`/JSON，忽略 `word:` 行会吃掉合法正文）；裸文本**帧中部**的字面标记不再剥离，只剥帧尾连续段（宁可保留一个罕见的字面 `[PING]`，也不丢正文、不提前终止）；网关 `GET /v1/models` 的 `tool_call:true` 属宿主富化，插件三处（`tool_call`/`toolcall`/`capabilities.toolcall`）已显式 `false` 并加了常驻测试。
+
+**测试**：新增 `tests/transport.test.mjs`（8 条，假进程注入 `spawnImpl`，离线覆盖并发串线/定时器泄漏/截断 200/uncaught/close 语义）、`tests/state.test.mjs`（9 条，跨进程 300 key/原子写/坏账本保留）、`tests/upstream.test.mjs`（4 条）；relay/history/usage/errors/models 各补若干，合计 **134 条**。状态层测试在回退成修前实现的副本上跑出 `pass 39 / fail 25`，证明每条都真咬住对应 bug。
+
 # 1.1.2
 
 三轮全面自检修复（67 单测全绿 + check 5/5 + 源码直连 live 复验）：
@@ -30,7 +82,7 @@
 
 全面自检修复（实测验证，54 单测全绿 + live 五项通过）：
 
-- **P0 上下文回归**：去掉「压平成单条 user」。上游只拒 assistant role、接受多条独立 user（实测多条 user→200 且答案正确）；现在 assistant 轮转成带「助手：」前缀的 user、保留多条结构，单条 ≤19000 字符、总预算恢复 60000。修复多轮超 ~19k 字符必 400 ERR_INPUT_LIMIT（实测 30037 ��符 / 13 条消息→200）。`limit.context` 改声明通道有效上下文 20000 token。
+- **P0 上下文回归**：去掉「压平成单条 user」。上游只拒 assistant role、接受多条独立 user（实测多条 user→200 且答案正确）；现在 assistant 轮转成带「助手：」前缀的 user、保留多条结构，单条 ≤19000 字符、总预算恢复 60000。修复多轮超 ~19k 字符必 400 ERR_INPUT_LIMIT（实测 30037 字符 / 13 条消息→200）。`limit.context` 改声明通道有效上下文 20000 token。
 - **P0 凭据形状（BUG#3）**：登录/续期成功项改顶层 `key`（原 `access` 落库为 `type:"oauth"` 导致密钥卡片无「移除」入口）；读取层 `key ?? access` 兼容旧账号。
 - **P1 流式空回答**：不再推 200 占位正文，改推错误帧（502），与非流式一致。
 - **P1 额度耗尽 429**：硬耗尽类（ERR_CONVERSATION/USER/ACCOUNT/IMAGE_GENERATION_LIMIT）错误体含「余额不足 / credits exhausted」让网关 fail-fast 换号，不再指数重试挂死 30–50s；软限流保留可重试语义。
