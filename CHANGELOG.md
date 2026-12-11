@@ -1,3 +1,16 @@
+# 1.1.18
+
+**第十八轮自检**（236 → 249 个离线单测，契约体检 71 项保持全绿）。这一轮拿非常规问句与路由边界逐条探，抓出一个确定性复现的归因缺陷和一个 OpenAI 兼容缺口。
+
+- **P1：天气/位置类问句被误报成「空回答 / IP 风控 / 换代理」，真实原因是上游索要位置权限**（`src/relay.mjs`，实测 2/2 确定性复现）：问「今天天气如何」「我附近有什么好吃的餐厅」时，上游回 `location-permission-prompt` 交互组件（`role:"ui-component"`）+ `[DONE]` 而**无正文**。早先 `readFrame` 把所有 `ui-component` 一律判 `kind:"image"`，chat 路径（`collectFrames` / `streamToOpenAI`）又把 image 帧静默丢弃 → 正文为空 → 退化成 502「上游返回了空回答：常见于出口 IP 被风控或额度已用尽，换一条代理线路」。换代理/重试都无效（确定性结果），用户被引向完全错误的处置。
+  - 修前实测（仓库代码直连上游）：「今天天气如何」非流式 2/2 → `502 upstream_error` 空回答文案；抓原始 SSE 见 `location-permission-prompt` 组件两帧 + `[DONE]`，`readFrame` 全判 `image`。对照「北京今天天气如何」→ 正常正文（写明地点即绕过权限弹窗）、「1+1等于几」→ 正常。
+  - 修复：`readFrame` 把非生图 `ui-component` 改判 `kind:"ui"` 并带组件名（`generate-image` 仍归图像，生图路径不受影响）；新增 `uiComponentError(names)`：`location-permission-prompt` 给「需要位置权限…请直接写明地点，例如『北京今天天气如何』」，未知组件点名组件并建议改写成无需交互授权的形式。`collectFrames` 与 `streamToOpenAI` 在「无正文但收到交互组件」时抛该错误（**422**，确定性结果不触发网关 5xx 重试；`signIn:kept` 不标记账号失效），有正文时组件照旧忽略、正文优先。
+  - 修后实测：天气非流式 → `422` 可操作文案；天气流式 → SSE 错误帧带 422 与文案；位置问句 → `422`；「北京今天天气如何」→ `200` 正常天气正文。
+- **P3：`GET /v1/models/{id}`（OpenAI `models.retrieve`）回 501，补齐为 200/404**（`index.mjs`，实测）：早先 `loader.fetch` 只实现 `GET /v1/models` 列表，单模型查询落到 501 `not_implemented`。直连 loader 的 OpenAI 客户端 `models.retrieve()` 拿不到模型对象（magpie 网关侧虽自答此路由，插件作为 OpenAI 兼容面仍应补齐）。
+  - 修前实测：`GET /v1/models/gpt-6-luna`、`/v1/models/duckai/gpt-6-luna`、`/v1/models/duckai/no-such` 全 → `501 not_implemented`。
+  - 修复：取 `/models/` 之后整段为 id（含斜杠的 `duckai/gpt-6-luna`、`tinfoil/gpt-oss-120b` 都接），`decodeURIComponent` 后剥 `duckai/` 前缀查表（与 `definitionFor` 同归一化）；已知回 200 `{id,object:"model",created,owned_by,name}`，未知回 404 `model_not_found`。列表路由不受影响。
+  - 修后实测：`gpt-6-luna` / `duckai/gpt-6-luna` → `200` model 对象；`duckai/no-such` → `404 model_not_found`；`GET /v1/models` 列表仍 `200`（7 模型）。
+
 # 1.1.17
 
 **第十七轮自检**（229 → 236 个离线单测，契约体检 71 项保持全绿）。这一轮把「输入预算」和「错误归因」两条横切路径拿真实流量逐条对照：生图与对话走的是同一个上游、同一套单条输入上限，但只有对话路径做了夹取；挑战端点的网络失败被默认状态码伪装成了「上游答了 502」。各抓出一个可复现缺陷。

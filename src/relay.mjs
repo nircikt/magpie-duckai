@@ -4,6 +4,19 @@ import { ApiError, CODES, envelopeOf, errorFrame, errorFromFrame, unwrapEnvelope
 
 const EMPTY_ANSWER = "（Duck.ai 上游这次没有返回文本：可能是出口被风控或额度已用尽，换个代理线路或稍后重试）"
 
+// 上游交互式组件（非生图）→ 本文本通道无法渲染。天气/位置类问句上游会回
+// location-permission-prompt 索要位置权限而无正文；早先这类帧被当图像丢弃，误报
+// 「空回答 / IP 风控 / 换代理」（确定性结果，换代理/重试都无效）。这里给出可操作的真实原因。
+// 422：请求本身合法，但上游需要交互授权才能作答 —— 确定性结果，不能让网关当 5xx 反复重试。
+export function uiComponentError(names) {
+  const list = [...new Set((names ?? []).filter(Boolean))]
+  const location = list.includes("location-permission-prompt")
+  const detail = location
+    ? "Duck.ai 需要位置权限才能回答这类问题（返回了交互式组件 location-permission-prompt），本文本通道无法授予权限。请在问题里直接写明地点，例如「北京今天天气如何」「上海附近有什么好吃的餐厅」。"
+    : `Duck.ai 返回了本文本通道无法渲染的交互式组件「${list.join("、") || "unknown"}」，没有给出文本回答。请把问题改写成不需要交互授权的形式（天气/位置类问题直接写明城市）。`
+  return new ApiError(detail, { status: 422, code: CODES.upstreamError, signIn: "kept" })
+}
+
 // 注：早先这里还有一个 export function stripMarkers(text) + 全局 CONTROL_MARKER 正则，
 // 对整帧无锚剥离所有控制标记。生产路径早已改成「只剥帧尾」（splitTailMarkers / TAIL_MARKERS），
 // 它只剩一条自测在喂自己 → 假绿 + 死代码，已删除。要剥标记一律走 readFrame。
@@ -357,8 +370,20 @@ export function readFrame(raw) {
     }
   }
   const role = typeof body.role === "string" ? body.role : ""
-  if (role === "generated-image" || role === "partial-image" || role === "ui-component") {
+  if (role === "generated-image" || role === "partial-image") {
     return { kind: "image", payload: body }
+  }
+  if (role === "ui-component") {
+    // 生图组件仍归图像（生图路径走 readImageFrame，这里只是兜底）；其余交互式组件
+    // （location-permission-prompt 等）不是图像。第十八轮实测：天气/位置类问句（「今天天气如何」
+    // 「我附近有什么好吃的餐厅」）上游回 location-permission-prompt 组件 + [DONE] 而**无正文**，
+    // 早先一律 kind:"image"，chat 路径又把 image 帧静默丢弃，退化成「空回答 / IP 风控 / 换代理」
+    // 的误导文案（实测 2/2 确定性复现，换代理/重试都无效）。改判 kind:"ui" 并带组件名，让
+    // collectFrames / streamToOpenAI 在「无正文」时给出可操作的真实原因（写明地点即可绕过权限提示，
+    // 实测「北京今天天气如何」→ 正常正文）。
+    const name = String(body.name ?? "")
+    if (name === "generate-image") return { kind: "image", payload: body }
+    return { kind: "ui", name, payload: body }
   }
   if (role === "" || role === "assistant") {
     const reasoning =
@@ -494,6 +519,7 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
   let sawText = false
   let closed = false
   let limitReached = false
+  const uiNames = new Set()
 
   return new ReadableStream({
     async start(controller) {
@@ -538,6 +564,7 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
             if (closed) return
             const read = readFrame(frame)
             if (read.kind === "error") throw errorFromFrame(read.payload)
+            if (read.kind === "ui" && read.name) uiNames.add(read.name)
             if (read.limitReached) limitReached = true
             if (read.kind === "reasoning") sendReasoning(read.reasoning)
             if (read.kind === "text") {
@@ -552,7 +579,11 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
         if (closed) return
         if (signal?.aborted) throw cancelErrorOf(signal)
         if (!sawText && !sentReasoning) {
-          throw new ApiError(EMPTY_ANSWER, { status: 502, code: CODES.upstreamError })
+          // 无正文但上游给了交互式组件：与 collectFrames 同源，给可操作的真实原因（422），
+          // 别误报「空回答 / 换代理」。errorFrame 会带上 422 与文案。
+          throw uiNames.size > 0
+            ? uiComponentError([...uiNames])
+            : new ApiError(EMPTY_ANSWER, { status: 502, code: CODES.upstreamError })
         }
         sendRole()
         // finish_reason 不再写死 "stop"：上游自报 [LIMIT_CONVERSATION:...] 说明这轮被限额截断，
@@ -613,10 +644,12 @@ export async function collectFrames(source, { signal, onCancel, idleMs } = {}) {
   const chunks = []
   let reasoning = ""
   let limitReached = false
+  const uiNames = new Set()
   try {
     for await (const frame of withIdleWatchdog(frames(source), { onCancel, signal, ...(idleMs ? { idleMs } : {}) })) {
       const read = readFrame(frame)
       if (read.kind === "error") throw errorFromFrame(read.payload)
+      if (read.kind === "ui" && read.name) uiNames.add(read.name)
       if (read.limitReached) limitReached = true
       if (read.kind === "reasoning") reasoning += read.reasoning
       if (read.kind === "text") {
@@ -632,6 +665,11 @@ export async function collectFrames(source, { signal, onCancel, idleMs } = {}) {
   if (signal?.aborted) throw cancelErrorOf(signal)
   const content = chunks.join("")
   const thought = reasoning.trim()
+  // 无正文但上游给了交互式组件（location-permission-prompt 等）：不是风控/额度问题，
+  // 而是上游需要交互授权。给出可操作的真实原因（422，不触发网关重试），别误报「换代理」。
+  if (content.length === 0 && thought.length === 0 && uiNames.size > 0) {
+    throw uiComponentError([...uiNames])
+  }
   // 思考模型只输出 reasoning、无正文时不算空回答：否则非流式回 502、
   // 流式回 200 + reasoning_content，同一份上游产出两条路径结论相反。
   return {

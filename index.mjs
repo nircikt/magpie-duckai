@@ -654,6 +654,30 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
               const isChat = method === "POST" && /\/chat\/completions\/?$/.test(pathname)
               const isImage = method === "POST" && /\/images\/generations\/?$/.test(pathname)
               if (!isChat && !isImage) {
+                // OpenAI models.retrieve：GET /v1/models/{id}。早先一律落到 501（只实现列表），
+                // 直连 loader 的 OpenAI 客户端 models.retrieve() 拿不到模型对象（第十八轮实测
+                // GET /v1/models/gpt-6-luna → 501 not_implemented）。网关侧虽自答此路由，插件作为
+                // OpenAI 兼容面仍应补齐。id 可能带斜杠（duckai/gpt-6-luna、tinfoil/gpt-oss-120b），
+                // 取 /models/ 之后整段；剥 duckai/ 前缀后查表（与 definitionFor 同一归一化）。
+                const single = method === "GET" ? pathname.match(/\/models\/(.+)$/) : null
+                if (single) {
+                  let rawId = single[1].replace(/\/$/, "")
+                  try {
+                    rawId = decodeURIComponent(rawId)
+                  } catch {
+                    /* keep raw */
+                  }
+                  const bare = rawId.replace(/^(?:duckai|duck\.ai|duckduckgo)\//i, "")
+                  const table = modelsFor(auth)
+                  const model = table[bare] ?? table[rawId]
+                  if (!model) {
+                    return errorResponse(404, CODES.modelNotFound, `没有这个模型：${rawId}。可用：${Object.keys(table).join("、")}`)
+                  }
+                  return new Response(
+                    JSON.stringify({ id: model.id, object: "model", created: 0, owned_by: PROVIDER, name: model.name }),
+                    { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
+                  )
+                }
                 return errorResponse(
                   501,
                   CODES.notImplemented,
