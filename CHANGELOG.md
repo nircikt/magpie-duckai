@@ -54,6 +54,22 @@ cardActions 门禁、指纹同源、编码卫生、密钥泄漏，一项都没�
 （`tier: "free"`）被算进 `freeCount`，于是卡片报「6 个免费模型」而宿主实际列出 7 条
 （实测 `magpie plugin list`：`duckai (Duck.ai, 7 models)`）。
 
+同一口径也修到了「刷新模型目录」这个卡片动作的回执：修前它用 `allModelIds()` 的全量条数（7），
+额度卡片用 `freeCount`（修前也是 7），修后两处都是 6 个**对话**模型。离线实测：
+
+```
+宿主模型表条数 = 7 → gpt-6-luna, gpt-5.4-mini, claude-haiku-5-5, mistral-small-2603,
+                    tinfoil/gpt-oss-120b, tinfoil/gemma4-31b, gpt-image-2-5
+修前 freeCount（含生图）= 7   修后 freeCount（排除 gpt-image-2-5）= 6
+修前动作回执 =「模型目录已刷新（7 个匿名模型）」
+修后动作回执 =「模型目录已刷新（6 个匿名对话模型）」
+```
+
+装到宿主后端到端确认：`magpie quota duckai --json` 的额度窗口 `display` 是
+`"6 个匿名模型 · 每日 00:00 UTC 重置"`（这段文案由 `usage.mjs` 的 `${modelCount} 个匿名模型`
+拼出来，`modelCount` 就是修好的 `freeCount`），三个卡片动作 `open-duckai` / `open-plans` /
+`refresh-models` 都在（说明 1.1.5 把门禁收紧成 `cardActions === true` 之后，真实宿主仍然开着这个开关）。
+
 ## 空目录也吃退避
 
 `adoptCatalogue` 遇到 HTTP 200 + `models: []` 返回 `false`，但 `refreshCatalogue` 修前直接

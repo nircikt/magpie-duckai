@@ -584,7 +584,8 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
             const ok = await refreshCatalogue()
             return {
               message: ok
-                ? `模型目录已刷新（${allModelIds({ paidIds: [] }).length} 个匿名模型）`
+                // 与额度卡片同口径：allModelIds 含生图模型（修前这里报 7、卡片报 6，两处数字打架）。
+                ? `模型目录已刷新（${allModelIds({ paidIds: [] }).filter((id) => id !== IMAGE_MODEL_ID).length} 个匿名对话模型）`
                 : "刷新失败：读不到上游目录，稍后再试",
             }
           }
