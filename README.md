@@ -4,7 +4,7 @@
 
 ## 功能
 
-- **免登录匿名通道**：6 个免费模型（GPT-6 Luna、GPT-5.4 mini、Claude Haiku 5.5、Mistral Small 4、gpt-oss 120B、Gemma 4 31B），不用注册、不用 API key。
+- **免登录匿名通道**：6 个免费对话模型 + 1 个生图模型（宿主模型列表里共 7 条；GPT-6 Luna、GPT-5.4 mini、Claude Haiku 5.5、Mistral Small 4、gpt-oss 120B、Gemma 4 31B），不用注册、不用 API key。
 - **订阅账号登录**：粘贴 Duck.ai 的 access token（可选附 refresh cookie 自动续期），解锁 Plus/Pro 付费模型（GPT-6.1 Terra、Claude Sonnet 5.5、GPT-6.2 Sol、Claude Opus 5.5）。
 - **多匿名账号**：重复启用可创建多个匿名账号，配合不同代理分散出口额度。
 - **流式与非流式对话**：OpenAI 兼容 `chat.completion` / `chat.completion.chunk`，带 usage 估算。
@@ -13,7 +13,7 @@
 - **图像生成**：`POST /v1/images/generations`，一次一张，返回 base64（实测 1024×1024）。上游不接受尺寸参数：`size` 只允许省略或 `auto`，传具体尺寸会明确 400（回包里的尺寸是上游实际输出）。
 - **动态模型目录**：启动后自动读取上游 `/duckchat/v1/models`，读不到时回退内置静态表。
 - **额度与活动权益**：账号卡片显示订阅计划、付费模型解锁数、官方额度窗口（6 小时 / 日 / 周 / 月）与活动赠送余额；匿名账号显示免费额度说明（每日 00:00 UTC 重置）。
-- **每日签到**：`auth.checkin` 钩子——每天确认当日额度已刷新并记录连续天数，结果直接显示在用量页账号卡片上（手动：`magpie accounts checkin`；自动：设置 → 用量 → 插件 → Daily check-in）。
+- **每日签到**：`auth.checkin` 钩子——每天确认当日额度已刷新并记录连续天数，结果直接显示在用量页账号卡片上（自动：设置 → 用量 → 插件 → Daily check-in）。
 - **卡片操作**：打开 Duck.ai、订阅与活动页、刷新模型目录。
 - **自动抗风控**：内置 x-vqd 滚动挑战求解（jsdom 执行上游下发脚本）+ Chrome TLS/H2 指纹传输（curl_cffi 持久 worker，进程内 Session 复用连接，每请求省 ~0.9–3.4s）；挑战链按出口隔离；遇到 418 挑战失败自动换新挑战重试一次；429/地区限制/出口风控给出明确错误指引；额度耗尽 fail-fast 换号不空转。
 
@@ -69,11 +69,27 @@ magpie plugin add github:nircikt/magpie-duckai
 
 Duck.ai 的免费/订阅额度在 **UTC 0 点**重置。插件的「签到」= 每天探活上游状态、确认当日额度已刷新，并累计连续天数；上游没有独立的签到发放接口，所以第一次与当天再点都返回 `done`（不虚报 `claimed`），上游 429 时返回 `failed` 并标记重试时间。签到结果展示在用量页，不做任何绕过验证的操作。
 
+## 请求参数
+
+上游 `/duckchat/v1/chat` 只认「消息数组 + 模型 + 思考档 + 联网开关」，OpenAI 那套采样旋钮它一个都没有。插件的处理是**诚实忽略**而不是假装生效：
+
+| 参数 | 处理 |
+| --- | --- |
+| `model` | 生效；未知模型 404（不打上游），可用列表在错误文案里给出 |
+| `messages` | 生效；按 4 字符/token 折算进 15000 token 上下文窗口，超窗从**头部**丢轮次（丢了多少会在回包里给截断信号） |
+| `stream` / `stream_options.include_usage` | 生效；`include_usage` 默认开，显式传 `false` 才不发 usage 帧 |
+| `reasoning_effort` | 生效；按模型能力夹取，不支持的档位不发给上游 |
+| `max_tokens` / `stop` / `temperature` / `top_p` / `frequency_penalty` / `presence_penalty` / `n` / `logprobs` | **上游不支持，收到即忽略**（不会报错，也不会假装生效）。需要限长请自己在提示词里写 |
+| `tools` / `tool_choice` | 上游不支持函数调用；模型表里 `tool_call`/`toolcall` 均为 false，宿主据此不下发工具 |
+| 生图 `size` | 只接受 `auto`（或省略）；上游自己决定尺寸，回包里给出**实测**宽高（解 base64 头得到，不编造） |
 ## 自检
 
 ```bash
-npm test            # 164 个离线单测（含传输层假进程并发回归）
-npm run check       # 体检：jsdom / python / curl_cffi / 配置完整性
+# 这两个命令要一份完整克隆：npm 包按 files 字段只发运行期文件，
+# 装出来的包里没有 tests/ 与 scripts/（在 node_modules 里跑 npm test 会找不到用例）。
+npm test            # 172 个离线单测（含传输层假进程并发回归、契约回归）
+npm run check       # 71 项契约体检：manifest / 插件契约（config、auth、loader、cardActions）
+                    # / 源码级不变量（指纹同源、控制标记、编码卫生）/ 密钥扫描 / 环境
 ```
 
 ## 常见问题

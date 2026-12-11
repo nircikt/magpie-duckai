@@ -103,7 +103,11 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
           // 后续所有刷新都被 `if (catalogueInFlight) return` 跳过。给它自己的截止信号。
           signal: AbortSignal.timeout(CATALOGUE_TIMEOUT_MS),
         })
-        return models.adoptCatalogue(payload)
+        const adopted = models.adoptCatalogue(payload)
+        // HTTP 200 但目录空/不可解析时 adoptCatalogue 返回 false：修前这里直接 return false，
+        // 失败时间戳没记 → catalogueStale 立刻又是 true，于是每次 provider.models() 都重打一遍
+        // /models，每遍最坏等满 CATALOGUE_TIMEOUT_MS（和 catch 分支一样该吃 30s 退避）。
+        return adopted ? true : models.markCatalogueFailure()
       } catch {
         const { markCatalogueFailure } = await import("./src/models.mjs")
         return markCatalogueFailure()
@@ -180,6 +184,8 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
     // 由插件决定。早先要求客户端显式声明（=== true），而 magpie 网关从不带 stream_options →
     // 所有流式请求的 token 记账恒为 0（实测 conc3 里 3 条流式全 in=0/out=0，同批 5 条非流式
     // 全 in=126/out=15）。显式传 false 的严格客户端仍然不发（符合 OpenAI 语义）。
+    // 上游没有 max_tokens / stop / temperature / top_p / n / logprobs 这些旋钮：收到即忽略，
+    // 不报错也不假装生效（README「请求参数」表逐条写明了处理）。限长只能靠提示词与上下文窗口裁剪。
     const includeUsage = body?.stream_options?.include_usage !== false
     const rawModel = body?.model
     const definition = definitionFor(rawModel, { paidIds: info.paidIds })
@@ -187,7 +193,9 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
       return errorResponse(
         404,
         CODES.modelNotFound,
-        `Duck.ai 没有这个模型：${String(rawModel ?? "(空)")}。可用：${allModelIds({ paidIds: info.paidIds }).join("、")}`,
+        // 宿主会在 provider 错误前面再加一层 "Duck.ai: " 前缀，插件自己的文案再带 "Duck.ai"
+        // 就成了 "Duck.ai: Duck.ai 没有这个模型：…"（实测网关 404 回包就是这个样子）。
+        `没有这个模型：${String(rawModel ?? "(空)")}。可用：${allModelIds({ paidIds: info.paidIds }).join("、")}`,
       )
     }
     if (definition.id === IMAGE_MODEL_ID) {
@@ -542,8 +550,11 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         const status = await cachedStatus(auth, info, signal)
 
         const table = modelTable({ paidIds: info.paidIds })
-        const freeCount = Object.values(table).filter((model) => model.free).length
-        const paidCount = Object.values(table).filter((model) => !model.free).length
+        // 生图模型不是对话模型：修前它被算进 freeCount（IMAGE_MODEL_DEF 的 tier 是 "free"），
+        // 于是额度卡片报「6 个免费模型」而实际列出来 7 个 —— 数字和文案对不上。
+        const chatModels = Object.entries(table).filter(([id]) => id !== IMAGE_MODEL_ID).map(([, model]) => model)
+        const freeCount = chatModels.filter((model) => model.free).length
+        const paidCount = chatModels.filter((model) => !model.free).length
         return {
           ...usageOf({
             auth: { ...info, label: accountLabelOf(auth) || info.label, expires: auth?.expires ?? 0 },

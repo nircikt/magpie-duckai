@@ -1,7 +1,7 @@
 {
   "name": "magpie-duckai",
-  "version": "1.1.6",
-  "description": "把 Duck.ai 接进 magpie：匿名与订阅双通道、6 个免登录模型、4 个订阅模型、流式对话、生图、额度窗口与每日签到。",
+  "version": "1.1.7",
+  "description": "把 Duck.ai 接进 magpie：匿名与订阅双通道、6 个免登录对话模型 + 1 个生图模型、4 个订阅模型、流式对话、生图、额度窗口与每日签到。",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -44,11 +44,11 @@
       "python": "",
       "proxy": ""
     },
-    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmNWI4M2QiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNlODYyMmMiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJ4PSIxNSIgZmlsbD0idXJsKCNnKSIvPjxlbGxpcHNlIGN4PSIyNyIgY3k9IjM4IiByeD0iMTUiIHJ5PSIxMiIgZmlsbD0iI2ZmZiIgZmlsbC1vcGFjaXR5PSIwLjk2Ii8+PGNpcmNsZSBjeD0iNDIiIGN5PSIyNCIgcj0iOC41IiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9IjAuOTYiLz48cGF0aCBkPSJNNTAgMjRsOSA0LTkgNHoiIGZpbGw9IiNlODYyMmMiLz48Y2lyY2xlIGN4PSI0NCIgY3k9IjIxLjUiIHI9IjEuOSIgZmlsbD0iIzJiMmIyYiIvPjwvc3ZnPg==",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij4KICA8ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj4KICAgIDxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iI2Y1YjgzZCIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2U4NjIyYyIvPgogIDwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPgogIDxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE1IiBmaWxsPSJ1cmwoI2cpIi8+CiAgPGVsbGlwc2UgY3g9IjI3IiBjeT0iMzgiIHJ4PSIxNSIgcnk9IjEyIiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9IjAuOTYiLz4KICA8Y2lyY2xlIGN4PSI0MiIgY3k9IjI0IiByPSI4LjUiIGZpbGw9IiNmZmYiIGZpbGwtb3BhY2l0eT0iMC45NiIvPgogIDxwYXRoIGQ9Ik01MCAyNGw5IDQtOSA0eiIgZmlsbD0iI2U4NjIyYyIvPgogIDxjaXJjbGUgY3g9IjQ0IiBjeT0iMjEuNSIgcj0iMS45IiBmaWxsPSIjMmIyYjJiIi8+CiAgPHBhdGggZD0iTTE0IDMyYzQtNyAxMi05IDE4LTUtNC04LTE0LTEwLTE4IDV6IiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9IjAuNzUiLz4KPC9zdmc+",
     "maxConcurrency": 1,
     "summary": {
       "zh": "Duck.ai 的 magpie 供应商：匿名免登录 + 订阅 Token 登录，6 个免费模型与 Plus/Pro 付费模型，流式对话、联网搜索、生图、额度窗口和每日签到。自带挑战求解与 Chrome 指纹传输，输出 418/502 时自动换挑战重试。",
-      "en": "Duck.ai provider for magpie: anonymous and subscription sign-in, six free models plus Plus/Pro models, streaming chat, web search, image generation, usage windows and a daily check-in."
+      "en": "Duck.ai provider for magpie: anonymous and subscription sign-in, six free chat models plus one image model and the Plus/Pro models, streaming chat, web search, image generation, usage windows and a daily check-in."
     }
   },
   "repository": {

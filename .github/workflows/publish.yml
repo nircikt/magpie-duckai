@@ -1,7 +1,8 @@
 name: publish
 
-# 推送到 npm 后，`magpie plugin add magpie-duckai`（不带 github:）即可安装。
+# 推 tag（v*）后发到 npm，`magpie plugin add magpie-duckai`（不带 github:）即可安装。
 # 需要仓库 Secret：NPM_TOKEN（npmjs.com → Access Tokens → Automation）。
+# --provenance 要 id-token: write（下面已给），产物会带上可验证的构建来源。
 on:
   push:
     tags: ["v*"]
@@ -12,28 +13,77 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
+      id-token: write # npm provenance
     steps:
       - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9 # 与 pnpm-lock.yaml 的 lockfileVersion '9.0' 对齐
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: pnpm
           registry-url: https://registry.npmjs.org
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
-      - name: Run tests
+
+      # 修前是 `npm install`：仓库里的锁文件是 pnpm 的，npm install 会自己解一遍依赖，
+      # CI 装出来的树和本机开发/发布的树不是同一棵（jsdom 的次要版本能漂）。
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Unit tests
         run: npm test
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install curl_cffi
+        run: pip install --disable-pip-version-check curl_cffi
+
+      - name: Contract check (npm run check)
+        run: npm run check
+
+      - name: Tag, package.json and CHANGELOG agree
+        run: |
+          node --input-type=commonjs -e '
+            const fs = require("node:fs")
+            const { execSync } = require("node:child_process")
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"))
+            const log = fs.readFileSync("CHANGELOG.md", "utf8")
+            if (!log.includes("# " + pkg.version)) { console.error("CHANGELOG 缺 # " + pkg.version); process.exit(1) }
+            const tag = process.env.GITHUB_REF_NAME || ""
+            if (tag && tag !== "v" + pkg.version) { console.error("tag " + tag + " 与 package.json " + pkg.version + 不一致"); process.exit(1) }
+            console.log("tag/version/CHANGELOG 一致：" + pkg.version)
+          '
+
+      - name: Tarball sanity (files field, no tests/scripts, python 传输脚本在内)
+        run: |
+          npm pack --dry-run --json > tarball.json
+          node --input-type=commonjs -e '
+            const fs = require("node:fs")
+            const pack = JSON.parse(fs.readFileSync("tarball.json", "utf8"))[0]
+            const list = pack.files.map((f) => f.path)
+            const bad = list.filter((p) => /^(tests|scripts|node_modules|\.github)\//.test(p) || p.endsWith(".test.mjs"))
+            const need = ["index.mjs", "package.json", "README.md", "CHANGELOG.md", "LICENSE", "bin/transport.py", "src/context.mjs", "registry-entry.json", "LICENSES/duckai-cpa-LICENSE"]
+            if (bad.length) { console.error("不该进包：" + bad.join(", ")); process.exit(1) }
+            for (const n of need) if (!list.includes(n)) { console.error("包里缺：" + n); process.exit(1) }
+            console.log("包内 " + list.length + " 个文件，" + pack.size + " 字节（未压缩 " + pack.unpackedSize + "）")
+          '
+
       - name: Check version is not published yet
         id: check
         run: |
-          VERSION=$(node -p "require('./package.json').version")
+          VERSION=$(node --input-type=commonjs -e 'process.stdout.write(require("./package.json").version)')
           if npm view "magpie-duckai@$VERSION" version >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
+
       - name: Publish
         if: steps.check.outputs.exists == 'false'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+        run: npm publish --access public --provenance

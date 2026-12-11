@@ -13,7 +13,7 @@ export const STATUS_PATH = "/duckchat/v1/status"
 export const SDK = "@ai-sdk/openai-compatible"
 
 // 与挑战求解器使用的 UA 必须完全一致：挑战里的指纹会把 UA 哈希进去。
-// 还必须与 curl_cffi 的 impersonate 目标同大版本：impersonate ���定 TLS/JA3 + HTTP2 指纹，
+// 还必须与 curl_cffi 的 impersonate 目标同大版本：impersonate 决定 TLS/JA3 + HTTP2 指纹，
 // UA 头决定应用层自述，两者对不上就是最典型的风控特征。本机 curl_cffi 0.17.0 提供
 // chrome136/142/145/146/150/151/152（**没有 141**），早先却写着 UA=Chrome/141 + impersonate=chrome136
 // —— 三方（context.UA / cffi-transport 默认 / challenge.DEFAULT_USER_AGENT=Chrome/156）各不相同。

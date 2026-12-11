@@ -77,7 +77,7 @@ def main() -> None:
                 sess_key = key
             # Session 按 (impersonate, proxy) 复用，而同一条代理线路上会跑**不同账号**：
             # 上一个账号响应里 Set-Cookie 留下的 cookie 会被下一个账号的请求带上（串号）。
-            # 每次请求前清空 cookie jar；TLS/HTTP2 连接与指纹���旧复用，省下的握手一点没多花。
+            # 每次请求前清空 cookie jar；TLS/HTTP2 连接与指纹照旧复用，省下的握手一点没多花。
             try:
                 session.cookies.clear()
             except Exception:  # noqa: BLE001

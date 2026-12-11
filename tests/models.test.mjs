@@ -73,7 +73,7 @@ test("live 目录过滤掉没有权限的付费模型", () => {
   assert.deepEqual(Object.keys(anon).sort(), ["gpt-6-luna", "gpt-image-2-5"])
   const pro = modelTable({ paidIds: paidIdsFor(["pro"]) })
   assert.ok(pro["gpt-6.2-sol"])
-  assert.equal(pro["gpt-6.1-terra"].free, undefined)
+  assert.equal(pro["gpt-6.1-terra"].free, false, "付费档必须显式 free:false（1.1.7 起；修前是 undefined，宿主的布尔判断落到默认路）")
 })
 
 test("模型解析剥掉供应商前缀", () => {
@@ -193,7 +193,7 @@ test("P1-7 重复 id 按「后写覆盖」去重，modelTable 与 definitionFor 
   assert.equal(table["dup-model"].name, "NEW")
   assert.deepEqual(def?.efforts, ["none", "low", "medium"])
   assert.deepEqual(Object.keys(table["dup-model"].variants ?? {}), ["none", "low", "medium"], "两处 efforts 必须一致")
-  assert.equal(table["dup-model"].free, undefined, "后写那条是付费档，不能标 free")
+  assert.equal(table["dup-model"].free, false, "后写那条是付费档，必须显式 free:false")
   // 后写那条带 supportedTools:["WebSearch"]，前一条没有 —— 用它验证「后写覆盖」真的生效
   assert.equal(def?.webSearch, true, "definitionFor 拿到的是后写那条")
   assert.match(table["dup-model"].tag, /联网/, "modelTable 拿到的是后写那条")
@@ -231,7 +231,7 @@ test("P1-8 live 目录里的新付费模型并入 paid 集合，静态表仍是�
   // pro：modelTable 与 definitionFor 都拿得到
   const proTable = modelTable({ paidIds: proIds })
   assert.ok(proTable["brand-new-pro"], "pro 的模型表里应有新模型")
-  assert.equal(proTable["brand-new-pro"].free, undefined)
+  assert.equal(proTable["brand-new-pro"].free, false, "live 目录里的付费模型也要显式 free:false")
   assert.deepEqual(Object.keys(proTable["brand-new-pro"].variants ?? {}), ["none", "high"])
   assert.equal(definitionFor("brand-new-pro", { paidIds: proIds })?.id, "brand-new-pro")
   assert.equal(definitionFor("duckai/brand-new-pro", { paidIds: proIds })?.id, "brand-new-pro", "带 provider 前缀也要能解析")

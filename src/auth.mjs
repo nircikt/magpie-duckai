@@ -75,16 +75,24 @@ export function isAnonymous(auth) {
   return !access || access === "anonymous"
 }
 
-export function statusOfAuth(auth) {
+export function statusOfAuth(auth, { now = Date.now() } = {}) {
   if (!auth) return { anonymous: true, plan: "", entitlements: [], paidIds: [], label: "" }
   if (isAnonymous(auth)) return { anonymous: true, plan: "", entitlements: [], paidIds: [], label: String(auth.accountId ?? "") }
   const meta = subscriptionMeta(accessOf(auth))
+  // JWT exp 闸：本文件早就有 subscriptionValid()（meta.expires < now 即失效），statusOfAuth 却从不调用它
+  // → 过期订阅照旧报成已登录、照旧给出全部 paidIds，宿主把付费模型列出来，用户一点就是上游 401，
+  //   而且那个 401 会被记成「上游错误」而不是「登录已失效」，账号永远不会被送去刷新/重登。
+  // 过期就如实报：不给付费模型、标 expired + signIn，让宿主走 refresh 流程。
+  const valid = subscriptionValid(meta, now)
+  const expired = Boolean(meta?.expires) && meta.expires < now
   return {
     anonymous: false,
-    plan: meta?.plan ?? "",
-    entitlements: meta?.entitlements ?? [],
-    paidIds: paidIdsOf(meta),
+    plan: valid ? (meta?.plan ?? "") : "",
+    entitlements: valid ? (meta?.entitlements ?? []) : [],
+    paidIds: valid ? paidIdsOf(meta) : [],
     label: meta?.email ?? String(auth.accountId ?? ""),
     expires: meta?.expires ?? 0,
+    expired,
+    ...(expired ? { signIn: "expired" } : {}),
   }
 }

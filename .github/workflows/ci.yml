@@ -1,0 +1,70 @@
+name: ci
+
+# 每次 push / PR 都跑：多 Node 版本单测 + 71 项契约体检 + 打包内容核对。
+# 发布（npm publish）在 publish.yml，只在 v* tag 上跑。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # engines.node 是 ">=20"：下限、LTS、以及开发机在用的 24 都要绿。
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9 # pnpm-lock.yaml 的 lockfileVersion 是 '9.0'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Unit tests
+        run: npm test
+
+      # check.mjs 里有一项要真的 curl_cffi（传输层依赖），装上才能让 71 项全绿；
+      # 不装的话那一项在 CI 里恒红，等于把体检变成了噪音。
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install curl_cffi
+        run: pip install --disable-pip-version-check curl_cffi
+
+      - name: Contract check (npm run check)
+        run: npm run check
+
+      - name: Tarball matches the files field
+        run: |
+          npm pack --dry-run --json > tarball.json
+          node --input-type=commonjs -e '
+            const fs = require("node:fs")
+            const list = JSON.parse(fs.readFileSync("tarball.json", "utf8"))[0].files.map((f) => f.path)
+            const bad = list.filter((p) => /^(tests|scripts|node_modules)\//.test(p) || p.endsWith(".test.mjs"))
+            const need = ["index.mjs", "package.json", "README.md", "bin/transport.py", "src/context.mjs", "LICENSES/duckai-cpa-LICENSE"]
+            if (bad.length) { console.error("不该进包：" + bad.join(", ")); process.exit(1) }
+            for (const n of need) if (!list.includes(n)) { console.error("包里缺：" + n); process.exit(1) }
+            console.log("包内 " + list.length + " 个文件")
+          '
+
+      - name: Version and changelog agree
+        run: |
+          node --input-type=commonjs -e '
+            const fs = require("node:fs")
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"))
+            const log = fs.readFileSync("CHANGELOG.md", "utf8")
+            if (!log.includes("# " + pkg.version)) { console.error("CHANGELOG 缺 # " + pkg.version); process.exit(1) }
+            console.log("version " + pkg.version + " 在 CHANGELOG 里有段落")
+          '

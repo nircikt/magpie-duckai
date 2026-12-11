@@ -1,3 +1,104 @@
+# 1.1.7
+
+第六轮自检批次 C 的第二部分：**契约体检从 5 项扩到 71 项**、**订阅过期闸**、**生图尺寸实测**、**付费档显式 free:false**、**CI 从「只跑单测」扩到「跑体检 + 核包」**。回归 **164 → 172**，`npm run check` **5/5 → 71/71**。
+
+## scripts/check.mjs：5 项 → 71 项契约体检
+
+修前只有 5 项环境探测（插件入口能 import、jsdom、python+curl_cffi、transport.py 在、许可证在），
+技能 §8-B step 2 要求的「发布前跑契约断言」实际是空的：manifest 字段、config 幂等、loader 不抛、
+cardActions 门禁、指纹同源、编码卫生、密钥泄漏，一项都没人查。现在分 6 组 71 项，全程离线：
+
+| 组 | 项数 | 代表性断言 |
+|---|---|---|
+| manifest | 15 | 单函数导出无 `export default`、`engines` 与当前 Node 相容、icon 是合法 SVG data URL、依赖只有 jsdom |
+| manifest ↔ 仓库 | 7 | CHANGELOG 有当前版本段落、registry-entry 与 package.json 不打架、`.gitignore` 挡住 `__pycache__` |
+| 插件契约（行为） | 21 | `await config(cfg)` 返回 **void** 且逐字段回填、已有值不覆盖；`loader.fetch` 未知路径返回 Response（永不抛）；生图端点未知 model 直接 404 不打上游；`cardActions === true` 时 `auth.usage()` 才带 3 个 actions（`id` 为 open-duckai/open-plans/refresh-models） |
+| 源码级不变量 | 15 | UA 大版本 == `impersonate` 大版本、`context.ICON` == `package.json` 的 icon、`CHARS_PER_TOKEN === 4`、KEEPALIVE_FRAME 整帧锚定且支持带值标记记、TAIL_MARKERS 的 `\s*` 在重复组里、`api.id` 而非 `apiId`、`toolcall`/`tool_call` 两种拼写都在、transport.py 每请求前清 cookie jar |
+| 编码卫生 | 3 | **全仓 0 处 U+FFFD**、源码无字面 BOM（tests/ 除外，那是剥 BOM 的夹具）、测试无 `.only` |
+| 密钥扫描 | 1 | 全仓（排除本脚本与测试夹具）扫 OpenAI 风格 key / 硬编码 JWT / 凭据字面量 / 鉴权头 / 私钥 |
+| 环境 | 5 | jsdom、python+curl_cffi、**本机 curl_cffi 是否支持当前 impersonate 目标**、transport.py 可编译 |
+
+本轮它当场抓出 3 个真问题：`bin/transport.py` 与 `src/context.mjs` 各有 3 个 U+FFFD（本轮编辑自己带进来的）、
+`context.ICON` 与 `package.json` 的 icon 美术不一致（context 多一条白色飘带）。两处乱码已修，icon 以
+`context.ICON` 为准同步进 manifest（882 字符），并由体检钉死相等。
+
+## 订阅过期闸：statusOfAuth 从不看 JWT 的 exp
+
+`src/auth.mjs` 里早就有 `subscriptionValid(meta, now)`（`meta.expires < now` 即失效），但 `statusOfAuth`
+从不调用它：过期订阅照旧报成已登录、照旧给出全部 `paidIds`。后果是宿主把付费模型列出来，用户一点
+就是上游 401，而那个 401 被记成「上游错误」而不是「登录已失效」，账号永远不会被送去刷新。
+
+修后：`subscriptionValid` 不通过就不给 `plan`/`entitlements`/`paidIds`，并新增 `expired: true` +
+`signIn: "expired"`；`label` 保留邮箱（还认得出是哪个账号），`now` 可注入（测试能钉住过期判断）。
+匿名与空账号路径不受影响。
+
+## 生图：尺寸不再缺席，400 文案不再自相矛盾
+
+- 删掉死代码 `const SIZES = new Set([...])`（4 元素白名单，从未参与判断）。
+- 修前 `size` 有两条各自可达的 400，文案互相矛盾：`"1024x1024"` 先过白名单、再撞第二条，
+  一条说「只接受 auto，收到 1024x1024」，另一条说「请省略 size 或用 auto」。现在合成一条，
+  文案带上实际收到的值。`" AUTO"` / `"auto "` 归一化后放行。
+- 新增 `imageSizeOf(base64)`：解 PNG IHDR、GIF 逻辑屏、BMP、WebP（VP8X/VP8L/VP8）、JPEG SOFn
+  头部，给出真实宽高与格式；只切前 262144 字符 base64，任何失败返回 `null`（不抛）。
+- `imageResponseBody` 在上游没给 `width`/`height` 时用实测值填 `size` 与 `mime_type`
+  （jpg → `image/jpeg`），上游给了就以上游为准。`usage` 一律不编造：生图回包里没有 token
+  用量就不给这个键（已由新测试钉死）。
+
+## 模型表：付费档显式 free:false
+
+修前 `tier === "free"` 才展开 `{ free: true, rate: 0 }`，付费档（`plus`/`pro`）**一个键都不带** →
+宿主拿到 `undefined` 而不是 `false`，「是否免费」的布尔判断全落默认路。现在恒给
+`free: <bool>`，`rate`/`cost` 仍按设计省略（订阅制没有可信的每 token 单价，宁可不给也不编）。
+
+`index.mjs` 的额度计数同步修正：`freeCount`/`paidCount` 排除 `IMAGE_MODEL_ID`。修前生图模型
+（`tier: "free"`）被算进 `freeCount`，于是卡片报「6 个免费模型」而宿主实际列出 7 条
+（实测 `magpie plugin list`：`duckai (Duck.ai, 7 models)`）。
+
+## 空目录也吃退避
+
+`adoptCatalogue` 遇到 HTTP 200 + `models: []` 返回 `false`，但 `refreshCatalogue` 修前直接
+`return false`，**不记失败时间戳** → `catalogueStale` 立刻又是 `true`，每次 `provider.models()`
+都重打一遍 `/models`，每遍最坏等满 `CATALOGUE_TIMEOUT_MS`。现在与 catch 分支一样调
+`markCatalogueFailure()`。离线实测：
+
+```
+adopt 空目录 = false
+记失败前 stale(1001) = true          ← 修前：下一毫秒就再打一次
+记失败后 stale(1001) = false  stale(31000) = true   ← 修后：30s 退避
+```
+
+## 错误文案不结巴
+
+宿主会在 provider 错误前再加一层 `Duck.ai: ` 前缀，插件自己的文案又带 `Duck.ai` →
+实测网关 404 回包是 `"message":"Duck.ai: Duck.ai 没有这个模型：no-such。…"`。插件侧去掉前缀。
+
+## CI
+
+- 新增 `.github/workflows/ci.yml`：push/PR 都跑，Node **20/22/24** 矩阵（`engines` 下限 + LTS + 开发机版本）、
+  `pnpm install --frozen-lockfile`（仓库锁文件是 pnpm 的 `lockfileVersion: '9.0'`）、`npm test`、
+  `pip install curl_cffi` 后跑 `npm run check`（不装 curl_cffi 那一项在 CI 里恒红，体检就成了噪音）、
+  tarball 内容与 `files` 字段核对（不许混进 tests/scripts/node_modules，必须含 bin/transport.py 与 LICENSES）、
+  version 与 CHANGELOG 一致。
+- `publish.yml`：`npm install` → `pnpm install --frozen-lockfile`（修前 CI 自己解依赖，装出来的树与本机不是同一棵）、
+  加契约体检、加 tag/`package.json`/CHANGELOG 三方一致校验、加 tarball 白/黑名单核对、
+  `npm publish --access public --provenance`（`id-token: write` 已在 permissions 里）。
+
+## README 事实纠正
+
+- 匿名通道是 **6 个对话模型 + 1 个生图模型**，宿主里共 7 条（修前写「6 个免费模型」，与 `plugin list` 对不上）。
+- `magpie accounts checkin` 是 **WorkBuddy 专用**命令（CLI 帮助原文：`WorkBuddy's daily check-in`），
+  不会调用插件的 `auth.checkin` 钩子；插件签到走「设置 → 用量 → 插件 → Daily check-in」。修前把它写成手动入口。
+- `npm test` / `npm run check` 需要**完整克隆**：npm 包按 `files` 只发运行期文件，装出来的包里没有 tests/ 与 scripts/。
+- 新增「请求参数」表：上游只认消息数组 + 模型 + 思考档 + 联网开关，`max_tokens`/`stop`/`temperature`/`top_p`/
+  `n`/`logprobs` 一律**诚实忽略**（不报错也不假装生效），`tools`/`tool_choice` 同理（模型表两种拼写都是 false）。
+- 单测数 164 → 172。
+
+## 测试
+
+164 → **172**：新增 `tests/audit-round7.test.mjs` 8 条（PNG/JPEG/GIF/WebP 尺寸自解、解不出返回 null、
+上游宽高优先、生图回包不带 usage、size 400 单条且文案自洽、JWT 过期闸三态、付费档 free:false、
+模型 404 文案不结巴）；`tests/models.test.mjs` 3 处 `free === undefined` 断言改成 `free === false`
+（那 3 条原本钉的是修前行为，现在钉新契约）。全量 `172/172`，`npm run check` `71/71`。
 # 1.1.6
 
 第六轮自检的批次 C 第一部分：**指纹统一**、**传输层账号串号**、**目录刷新孤儿请求**，再加 4 处假绿测试整备。回归 **162 → 164**，`npm run check` 5/5。

@@ -65,7 +65,11 @@ export function magpieModel(def) {
     },
     capabilities: { reasoning, toolcall: false, attachment: false, input, output },
     ...(Object.keys(variants).length > 0 ? { variants } : {}),
-    ...(def.tier === "free" ? { free: true, rate: 0 } : {}),
+    // 契约里 free 是布尔判据：修前只有免费模型带 `free: true, rate: 0`，付费档（tier: plus / pro）
+    // 一个键都不带 → 宿主拿到的 `model.free` 是 undefined 而不是 false，「是否免费」的分支全走默认路。
+    // rate / cost 故意不给：duck.ai 付费档是订阅制，没有可信的每 token 单价，编数字比省略更糟。
+    free: def.tier === "free",
+    ...(def.tier === "free" ? { rate: 0 } : {}),
     tag: tags.join(" · "),
   }
 }
