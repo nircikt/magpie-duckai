@@ -24,18 +24,23 @@
 //    所有 provider 请求、在飞的 SSE 流、GUI 调用一起停摆（1ms 间隔 setInterval 增量 0 次）。
 //    现在最多等 ~100ms；陈旧锁改用 renameSync 原子抢占（修前「statSync 判龄 → rmSync → wx」
 //    四步非原子，实测两个进程 30/30 轮同时持锁，且 A 的 releaseLock 会删掉 B 刚建的锁）。
+// ⑦ append-only 日志（第十四轮）：整份 JSON 的「读-改-写」在真并发下必然丢键——锁是 best-effort
+//    （拿不到就无锁写），而每一次 save 都会把「自己快照里没有的键」一起抹掉，收敛补写本身也是
+//    RMW，同样会被对端盖掉。实测 12 进程 × 8 键 × 5 轮：账本 188/192、282/288、375/384、
+//    466/480，日志里打出「并集补写 10 轮未收敛」，键确实永久消失。
+//    现在每次签到只往 <账本>.journal **追加一行**（O_APPEND，小行写入不会互相踩），
+//    整份 JSON 文件降级成「投影」（供人读、供老版本兼容），丢了也无所谓：load() 以
+//    「投影 + 日志逐行合并（后写胜）」为准，键不可能因为别人覆盖投影而消失。
+//    约束：日志只追加、不截断（每条 ~80 字节，一天一账号一条 → 4MB 约 5 万条，够用几十年）。
 import {
-  closeSync,
+  appendFileSync,
   copyFileSync,
   existsSync,
   mkdirSync,
-  openSync,
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
-  writeSync,
 } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
@@ -44,14 +49,7 @@ const FILE = path.join(
   String(process.env.DUCKAI_STATE_DIR ?? "").trim() || path.join(homedir(), ".config", "magpie"),
   "duckai-checkin.json",
 )
-const LOCK_FILE = `${FILE}.lock`
-const LOCK_WAIT_MS = 5 // 锁被占用时的轮询间隔
-// 早先是 400 次（~2s 上限）：实测同步阻塞宿主 2323/2360ms（见文件头 ⑤）。锁只是 best-effort，
-// 等不到就无锁走「写前重读 merge + 写后复核 + 重试」，不值得为它停摆整个网关。
-const LOCK_ATTEMPTS = 20 // 最多等 ~100ms
-const LOCK_STALE_MS = 5_000 // 锁龄超过这个值视为崩溃残留，原子抢过来
-// 锁的所有权凭证：releaseLock 只删自己的锁，避免抢占竞态下删掉别人刚建的锁。
-const LOCK_TOKEN = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`
+const JOURNAL = `${FILE}.journal`
 
 function sleepSync(ms) {
   try {
@@ -86,16 +84,23 @@ function quarantineCorrupt(raw) {
   }
 }
 
-function load() {
+// 投影文件（人读/老版本兼容）。读失败返回 null（≠ 不存在），调用方据此不进入写分支。
+// 重试 3 次：并发写者用「删+改名」降级路径刷新投影时，读者会撞上一个极短的 ENOENT/EBUSY
+// 窗口——第十四轮 12 进程压力下这里有 2~3% 的读直接失败、签到被整轮放弃（实测 379/384）。
+function readSnapshot() {
   let raw
-  try {
-    if (!existsSync(FILE)) return {}
-    raw = readFileSync(FILE, "utf8")
-  } catch {
-    // 读失败（EBUSY/EPERM/共享冲突）≠ 账本不存在：返回 null 让调用方不进入写分支。
-    // 早先 catch 返回 {}，claimToday 会以「单键账本」覆盖落盘——整本账号记录被一个
-    // 瞬时 IO 错误静默抹掉，且此时原文件并未损坏，quarantineCorrupt 不会留副本（第九轮修复）。
-    return null
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      if (!existsSync(FILE)) return {}
+      raw = readFileSync(FILE, "utf8")
+      break
+    } catch {
+      // 读失败（EBUSY/EPERM/共享冲突/瞬时空窗）≠ 账本不存在：返回 null 让调用方不进入写分支。
+      // 早先 catch 返回 {}，claimToday 会以「单键账本」覆盖落盘——整本账号记录被一个
+      // 瞬时 IO 错误静默抹掉，且此时原文件并未损坏，quarantineCorrupt 不会留副本（第九轮修复）。
+      if (attempt === 2) return null
+      sleepSync(1)
+    }
   }
   if (!String(raw).trim()) return {}
   try {
@@ -105,6 +110,62 @@ function load() {
     // ③ 撕裂/损坏：留副本再当成空账本，绝不静默丢历史
     quarantineCorrupt(raw)
     return {}
+  }
+}
+
+// 追加日志：每行 {"id":"<键>","record":{day,streak,at}}。坏行跳过（不因为一行烂掉丢整本）。
+// 读失败返回 null（与「没有日志」区分开：读不到就不该认为某个键没签过）。
+function readJournal() {
+  let raw
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      if (!existsSync(JOURNAL)) return []
+      raw = readFileSync(JOURNAL, "utf8")
+      break
+    } catch {
+      if (attempt === 2) return null
+      sleepSync(1)
+    }
+  }
+  const entries = []
+  for (const line of String(raw).split("\n")) {
+    const text = line.trim()
+    if (!text) continue
+    try {
+      const parsed = JSON.parse(text)
+      const id = parsed?.id
+      const record = parsed?.record
+      if (typeof id === "string" && record && typeof record === "object" && record.day) {
+        entries.push([id, record])
+      }
+    } catch {
+      /* 半行（进程在写一行中间被杀）或垃圾行：跳过，其余行仍然有效 */
+    }
+  }
+  return entries
+}
+
+// 权威视图 = 投影 + 日志逐行合并（后写胜）。日志只追加，所以任何键都不会因为
+// 别人覆盖投影而消失（第十四轮：修前 12 进程并发实测 188/192、282/288、375/384、466/480）。
+function load() {
+  const snapshot = readSnapshot()
+  if (snapshot === null) return null
+  const entries = readJournal()
+  if (entries === null) return null
+  if (!entries.length) return snapshot
+  const merged = { ...snapshot }
+  for (const [id, record] of entries) merged[id] = record
+  return merged
+}
+
+// 一次签到 = 一行追加。O_APPEND 的小行写入不会互相踩，因此不需要锁，也不会丢别人的键。
+function appendClaim(id, record) {
+  try {
+    ensureDir()
+    appendFileSync(JOURNAL, `${JSON.stringify({ id, record })}\n`, "utf8")
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -164,71 +225,6 @@ function save(data) {
   return false
 }
 
-// 陈旧锁抢占必须原子：早先是「statSync 判龄 → rmSync → openSync('wx')」四步非原子，
-// 两个进程会同时判 stale、同时 rmSync、同时 wx 成功 → 实测 30/30 轮双双持锁（重叠 300–600ms），
-// 而互斥失效又正好把 ④ 的写后复核暴露给 EPERM。renameSync 覆盖是原子的：抢输的一方拿 ENOENT，
-// 只有一个进程能进入「清掉陈旧锁 → 重新 wx 建锁」。
-function stealStaleLock() {
-  const stale = `${LOCK_FILE}.stale-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
-  try {
-    renameSync(LOCK_FILE, stale)
-  } catch {
-    return false // 别人已经抢走，或锁刚被释放
-  }
-  try {
-    rmSync(stale, { force: true })
-  } catch {
-    /* 残骸清不掉也不影响：它已经不是锁文件了 */
-  }
-  return true
-}
-
-// best-effort 互斥：O_EXCL 建锁文件。拿不到（超时/权限问题）就返回 false，调用方无锁继续
-// （仍然重读 merge + 写后复核），绝不死等。
-function acquireLock() {
-  for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt++) {
-    try {
-      const fd = openSync(LOCK_FILE, "wx")
-      try {
-        writeSync(fd, LOCK_TOKEN)
-      } catch {
-        /* token 只用于 releaseLock 认所有权 */
-      }
-      closeSync(fd)
-      return true
-    } catch (error) {
-      if (error?.code !== "EEXIST") return false
-      try {
-        if (Date.now() - statSync(LOCK_FILE).mtimeMs > LOCK_STALE_MS) {
-          // 崩溃残留的陈旧锁：抢到才重试建锁，抢输说明别人已持锁，按新鲜锁退避。
-          if (stealStaleLock()) continue
-          sleepSync(LOCK_WAIT_MS)
-          continue
-        }
-      } catch {
-        continue // 锁刚被释放，立刻重试
-      }
-      sleepSync(LOCK_WAIT_MS)
-    }
-  }
-  return false
-}
-
-function releaseLock() {
-  try {
-    // 只删自己的锁：早先无条件 rmSync，抢占竞态下会把别的进程刚建的锁删掉，
-    // 于是第三个进程随即可进入临界区。
-    if (readFileSync(LOCK_FILE, "utf8") !== LOCK_TOKEN) return
-  } catch {
-    return // 锁已不在（被别人抢走或已释放）
-  }
-  try {
-    rmSync(LOCK_FILE, { force: true })
-  } catch {
-    /* 忽略 */
-  }
-}
-
 export function utcDay(now = new Date()) {
   return now.toISOString().slice(0, 10)
 }
@@ -249,99 +245,65 @@ export function readRecord(key) {
 }
 
 // 返回 { claimed, persisted, streak, record }。
-// persisted:false = 本机账本没写进去（写失败或写后复核不通过）：调用方绝不能据此报
+// persisted:false = 本机账本没写进去（日志追加失败或合并复核不通过）：调用方绝不能据此报
 // 「已确认 / 连续 N 天」，那是虚报（陷阱 #96：签到只认流水实证）。
 export function claimToday(key, { now = new Date() } = {}) {
   const id = String(key)
   const day = utcDay(now)
   const yesterday = utcDay(new Date(now.getTime() - 86_400_000))
 
-  // 快路径：今天已经签过就不必抢锁。
-  const peeked = ownRecord(load(), id) ?? {}
-  if (peeked.day === day) {
-    return { claimed: false, persisted: true, streak: Number(peeked.streak) || 0, record: peeked }
+  // 读不到磁盘现状就不 claim（第九轮契约）：此时不知道昨天签没签，也没有可信的写入基线。
+  const peeked = load()
+  if (peeked === null) return { claimed: false, persisted: false, streak: 0, record: null }
+
+  // 快路径：今天已经签过（投影或日志里都算）。
+  const already = ownRecord(peeked, id) ?? {}
+  if (already.day === day) {
+    return { claimed: false, persisted: true, streak: Number(already.streak) || 0, record: already }
   }
 
-  ensureDir()
-  const locked = acquireLock()
-  try {
-    let streak = 0
-    // 写失败/复核不通过就重来一轮（重读 → merge → 写 → 复核），最多 8 次。
-    for (let attempt = 0; attempt < 8; attempt++) {
-      // ② 落盘前重读磁盘并 merge：别的进程在这期间写入的记录不会被内存快照覆盖掉。
-      const fresh = load()
-      // 读失败这轮绝不写：fresh 为 null 意味着磁盘现状未知，拿 {} 兜底会写单键账本覆盖整本。
-      if (fresh === null) {
-        sleepSync(2)
-        continue
-      }
-      const current = ownRecord(fresh, id) ?? {}
-      if (current.day === day) {
-        return { claimed: false, persisted: true, streak: Number(current.streak) || 0, record: current }
-      }
-      streak = current.day === yesterday ? (Number(current.streak) || 0) + 1 : 1
-      const record = { day, streak, at: now.toISOString() }
-      const expected = { ...fresh, [id]: record }
-      if (!save(expected)) continue
-      // ④ 写后复核：以磁盘读回的内容为准，不 save() 的返回值为准
-      //    （Windows rename 在并发读者下会 EPERM，降级路径也可能只写进一半）。
-      const back = ownRecord(load(), id)
-      if (back && back.day === day && Number(back.streak) === Number(streak)) {
-        // ⑤ 并集补写：自我复核只能证明「我们的键在」，证明不了「别人的键没被我们盖掉」。
-        //    实测（1.1.6）：两个进程各 claim 150 个不同 key，300 个里偶尔只剩 299 ——
-        //    A 在 load() 之后、rename 之前，B 写进了自己的键；A 的快照里没有 B 的键，
-        //    A 覆盖之后 B 的键永久消失，而 A、B 各自的自我复核都已经通过了。
-        //    1.1.7 修法：把补写从「单次 save」改成「循环到收敛」——补写本身也是一轮
-        //    「重读 → merge → 写」，同样可能被对端紧接着的写入盖掉（实测带 I/O 压力
-        //    连跑 15 轮，单次补写仍偶发 299/300）。每轮都以磁盘现状为准做并集
-        //    （{ ...expected, ...snapshot }：expected 里有而磁盘缺的键补回，磁盘上更新的
-        //    值一律保留），操作幂等且只增不减，A、B 双方都在补写时会收敛。
-        const expectedKeys = Object.keys(expected)
-        for (let repair = 0; repair < 10; repair++) {
-          const snapshot = load()
-          if (snapshot === null) {
-            sleepSync(2)
-            continue
-          }
-          const missing = expectedKeys.filter((k) => !Object.hasOwn(snapshot, k))
-          if (!missing.length) break // 已收敛：磁盘上有我们该负责的全部键
-          if (!save({ ...expected, ...snapshot })) {
-            sleepSync(2)
-            continue
-          }
-          const verify = load()
-          // 收敛判据不止「键都在」：我们自己的键还得仍是我们写的 day/streak
-          //（并发写者重写同键时以磁盘为准，但那在收敛意义上不算完成）。
-          const own = verify && typeof verify === "object" ? ownRecord(verify, id) : null
-          if (verify && expectedKeys.every((k) => Object.hasOwn(verify, k)) && own && own.day === day) break
-          sleepSync(2) // 补写又被盖掉了：让别的进程放手再来一轮
-        }
-        // 循环耗尽仍未收敛：不静默。键丢失对调用方与运维必须可观测（陷阱 #96 的流水不能悄悄缺页）。
-        const finalState = load()
-        if (finalState && typeof finalState === "object") {
-          const stillMissing = expectedKeys.filter((k) => !Object.hasOwn(finalState, k))
-          if (stillMissing.length) {
-            console.error(
-              `[duckai] 签到账本并集补写 10 轮未收敛，仍有 ${stillMissing.length} 个键未落盘（并发写者覆盖）：${stillMissing
-                .slice(0, 8)
-                .join(", ")}${stillMissing.length > 8 ? " 等" : ""}`,
-            )
-          }
-        }
-        return { claimed: true, persisted: true, streak, record }
-      }
-      // 复核不通过（并发写者刚覆盖 / 降级写半截）：让别的进程放手再来一轮，避免空转重试。
+  let streak = 0
+  for (let attempt = 0; attempt < 8; attempt++) {
+    // 每轮都以「投影 + 日志」合并视图为准算连续天数，不用内存快照。
+    const fresh = load()
+    if (fresh === null) {
       sleepSync(2)
+      continue
     }
-    return { claimed: false, persisted: false, streak, record: null }
-  } finally {
-    if (locked) releaseLock()
+    const current = ownRecord(fresh, id) ?? {}
+    if (current.day === day) {
+      return { claimed: false, persisted: true, streak: Number(current.streak) || 0, record: current }
+    }
+    streak = current.day === yesterday ? (Number(current.streak) || 0) + 1 : 1
+    const record = { day, streak, at: now.toISOString() }
+
+    // ① 权威写入：往日志追加一行。别人并发写投影动的只是别人的键，我们这行append之后
+    //    不可能被覆盖掉（这正是第十四轮修掉的丢键路径）。
+    if (!appendClaim(id, record)) {
+      sleepSync(2)
+      continue
+    }
+    // ② 投影刷新（best-effort）：写失败只是投影陈旧，事实已在日志里，下次 load 会自动补齐。
+    save({ ...fresh, [id]: record })
+    // ③ 复核以合并视图为准，不以任何写接口的返回值为准。
+    const back = ownRecord(load(), id)
+    if (back && back.day === day && Number(back.streak) === Number(streak)) {
+      return { claimed: true, persisted: true, streak, record }
+    }
+    // 复核不通过（极端：日志读不到/被截断）：退让一下再试，避免空转。
+    sleepSync(2)
   }
+  console.error(`[duckai] 签到账本 8 轮追加后复核仍不通过（键 ${id}，日 ${day}）：本条不报「已确认」`)
+  return { claimed: false, persisted: false, streak, record: null }
 }
 
 export function checkinFile() {
   return FILE
 }
 
+export function journalFile() {
+  return JOURNAL
+}
+
 // 离线回归测试注入用（load 的三种结果：{} 不存在 / null 读失败 / 解析失败隔离后 {}）。
-export const __testables = { load }
+export const __testables = { load, readJournal }
