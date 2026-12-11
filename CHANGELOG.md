@@ -1,3 +1,25 @@
+# 1.1.23
+
+**第二十二轮自检·交付门禁补完**。1.1.22 的代码修复是对的，但发布动作本身漏了两道门禁——这一版把它们补齐，并把「发布前必须跑 check」这件事变成 CI 能挡住的事。
+
+- **`npm run check` 在 1.1.22 的 HEAD 上是红的**（实测 `70/71 项通过（1 项失败）`，exit 1）：`scripts/check.mjs` 有一项断言 CHANGELOG 里存在 `# <package.version>` 段落，而 1.1.22 只改了 `package.json` 与 README，CHANGELOG 顶部仍是 `# 1.1.21`。也就是说 1.1.22 的代码没问题，但它的**发布自检没跑**——`node --check`（语法）不等于 `npm run check`（契约体检）。本版补上 1.1.22 的完整变更记录（BUG #257 的三处降级点、修前/修后实测数据、复发检测命令），实测 `71/71 项通过（0 项失败）`。
+- **CI 从单系统���到三系统矩阵**（`.github/workflows/ci.yml`）：此前 `runs-on: ubuntu-latest`，矩阵只有 node 20/22/24。本插件的主要用户环境是 Windows，而 Windows 的路径分隔符、`DUCKAI_PYTHON` 解释器探测、python worker 启动路径**完全没有门禁覆盖**。现在 `os × node` 双��阵（ubuntu / windows / macos × 20 / 22 / 24 = 9 组），并统一 `defaults.run.shell: bash`——windows runner 默认 pwsh，`npm pack --dry-run --json > tarball.json` 会被写成 UTF-16LE，后面 `JSON.parse` 必炸；`pip` 也改成 `python -m pip` 以免命中 PATH 上的存根。本机（Windows）实测 279/279 单测 + 71/71 体检全绿，证明 windows 分支可行。
+
+# 1.1.22
+
+**第二十二轮自检**（271 → 279 个离线单测）。这一轮盯「用户点停止之后发生了什么」，抓出一条让取消被当成上游故障、进而触发网关无效重试的分类缺陷。
+
+- **BUG #257：取消 / 超时被逐级降级成 503，网关按 failRate 重试已取消的请求**（`src/challenge.mjs` + `src/upstream.mjs`，实测）。用户点停止后，插件回的是「连不上上游：请求已被取消」+ 503，网关据此认为上游故障，�� `again:1000/2000` 又发两轮——白烧匿名额度、白占一条 `maxConcurrency=1` 的出口。根因是三处连续降级：
+  1. `ChallengeManager._fetchWithTimeout()` 用 `{ ...init, signal: controller.signal }` **覆盖**调用方 signal，宿主的取消传不到传输层；
+  2. 同一个 catch 把任何错误（含传输层已分类的 `ApiError(499/504)`）一律包成 `ChallengeError(type:"network_error")`，状态码丢失；
+  3. `challengeLeaseError()` 的 `network_error` 分支与 `sendChat()` 的 catch 都把它们统一映射成 `503 upstream_unavailable`。
+  - 修前实测（注入 `fetchImpl` 抛 `ApiError(499)`，无代理）：`chatCalls=2`、`RESULT status=503 code=upstream_unavailable msg="连不上挑战端点（网络或代理不可用）：请求已被取消"`。
+  - 线上同形证据（`~/.config/magpie/routing/2026-12-11.jsonl`）：`{"id":"duckai","status":503,"ms":5601,"again":1000,"error":"Duck.ai: 连不上上游：请求已被取消"}`、另两条 `ms:8599/queued:4391` 与 `ms:969` 同样带 `again`。
+  - 修复：`_fetchWithTimeout` 改用 `AbortSignal.any([controller.signal, callerSignal])` 合并两个信号；catch 对 `status===499/504` 保留 `ChallengeError.status` 与 `type`（`canceled`/`timeout`，`retriable:false`）；`_fetchStatusChallengeLocked` / `_ensureVersionLocked` / `_ensureSolvedLocked` / `acquire` 全链路把 signal 传下去，`openChatStream` 在 `manager.acquire()` 时带上 signal；`challengeLeaseError()` 与 `sendChat()` 的 catch 都先读 `error.status`，只对 499/504（及 sendChat 的 502）原样透传并保留 `signIn:"kept"`。未分类的裸网络错误仍兜底 503，不改原语义。
+  - 修后实测（同一探针、同一环境）：`chatCalls=1`、`RESULT status=499 code=invalid_request`、`signIn=kept`；新增 8 条离线回归（`tests/audit-round22.test.mjs`），全量 `tests 279 / pass 279 / fail 0`；网关端到端 `POST /v1/chat/completions` → 200 `content=OK`。
+  - 复发检测：`node --test tests/audit-round22.test.mjs`；`Select-String ~/.config/magpie/routing/*.jsonl -Pattern '"status":503.*请求已被取消'` 应无输出。
+- **CI 矩阵补齐三系统**（`.github/workflows/ci.yml`）：此前只在 `ubuntu-latest` 上跑 node 20/22/24，Windows 的路径分隔符、`DUCKAI_PYTHON` 探测与 python worker 启动路径没有任何门禁覆盖——而本插件的主要用户环境就是 Windows。现在 `os × node` 双矩阵（ubuntu / windows / macos × 20 / 22 / 24），离线用例与 `check.mjs` 在三系统上都必须绿。
+
 # 1.1.21
 
 **第二十一轮自检**（267 → 271 个离线单测，契约体检 71 项保持全绿）。这一轮盯挑战求解状态机，抓出一个让过期滚动挑战永远无法退避重取的时钟缺陷。

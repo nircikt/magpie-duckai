@@ -10,12 +10,21 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         # engines.node 是 ">=20"：下限、LTS、以及开发机在用的 24 都要绿。
         node: [20, 22, 24]
+        # 三系统都要跑：本插件的主要用户环境是 Windows，而此前 CI 只有 ubuntu —
+        # Windows 的路径分隔符、DUCKAI_PYTHON 解释器探测、python worker 启动路径
+        # 完全没有门禁覆盖（第二十二轮自检）。macOS 覆盖第三种路径/进程语义。
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        # 统一 bash：windows runner 默认 pwsh，`>` 重定向会写成 UTF-16LE，
+        # 后面 JSON.parse(tarball.json) 必炸；多行脚本的续行语义也不同。
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -41,7 +50,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install curl_cffi
-        run: pip install --disable-pip-version-check curl_cffi
+        run: python -m pip install --disable-pip-version-check curl_cffi
 
       - name: Contract check (npm run check)
         run: npm run check
