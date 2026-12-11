@@ -6,7 +6,13 @@ export function readImageRequest(body) {
   const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : ""
   if (!prompt) throw new ApiError("images/generations 需要非空的 prompt", { status: 400, code: CODES.invalidRequest })
 
-  const count = body?.n === undefined || body?.n === null ? 1 : Number(body.n)
+  // n 只收整数 number：Number("1")/Number(true)/Number([1]) 都是 1，早先宽松转换把
+  // n:true、n:[1] 当 n=1 接受，n:[2] 又报「收到 2」（第十一轮）。
+  const rawCount = body?.n
+  if (rawCount !== undefined && rawCount !== null && (typeof rawCount !== "number" || !Number.isInteger(rawCount))) {
+    throw new ApiError(`n 必须是正整数，收到 ${JSON.stringify(rawCount)}`, { status: 400, code: CODES.invalidRequest })
+  }
+  const count = rawCount ?? 1
   if (!Number.isInteger(count) || count < 1) {
     throw new ApiError(`n 必须是正整数，收到 ${String(body?.n)}`, { status: 400, code: CODES.invalidRequest })
   }

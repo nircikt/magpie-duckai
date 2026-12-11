@@ -178,29 +178,30 @@ const DUP_CATALOGUE = {
   ],
 }
 
-test("P1-7 重复 id 按「后写覆盖」去重，modelTable 与 definitionFor 拿到同一条", () => {
+test("P1-7 重复 id 合并去重：free 取并集、能力字段不丢、两处拿到同一条（第十一轮把「后写覆盖」改成逐字段合并）", () => {
   resetCatalogue()
   assert.equal(adoptCatalogue(DUP_CATALOGUE), true)
   const paidIds = paidIdsFor(["pro"])
-  assert.equal(paidIds.filter((id) => id === "dup-model").length, 1, "paid 集合里该 id 只应出现一次")
+  // 两条 accessTier 并集含 free → 该模型对匿名开放，不再进付费可见集合（付费用户照样能用）
+  assert.equal(paidIds.includes("dup-model"), false, "含 free 的模型不应出现在付费集合")
   assert.equal(new Set(paidIds).size, paidIds.length, "paid 集合不应有重复 id")
 
   const table = modelTable({ paidIds })
   const def = definitionFor("dup-model", { paidIds })
   assert.equal(Object.keys(table).filter((id) => id === "dup-model").length, 1, "模型表里该 id 只出现一次")
   // 修前：modelTable 给 NEW、definitionFor 给 OLD → 列表里有、对话 404
-  assert.equal(def?.name, "NEW")
+  assert.equal(def?.name, "NEW", "名字仍按后写那条")
   assert.equal(table["dup-model"].name, "NEW")
   assert.deepEqual(def?.efforts, ["none", "low", "medium"])
   assert.deepEqual(Object.keys(table["dup-model"].variants ?? {}), ["none", "low", "medium"], "两处 efforts 必须一致")
-  assert.equal(table["dup-model"].free, false, "后写那条是付费档，必须显式 free:false")
-  // 后写那条带 supportedTools:["WebSearch"]，前一条没有 —— 用它验证「后写覆盖」真的生效
-  assert.equal(def?.webSearch, true, "definitionFor 拿到的是后写那条")
-  assert.match(table["dup-model"].tag, /联网/, "modelTable 拿到的是后写那条")
+  assert.equal(table["dup-model"].free, true, "先写那条的 free 不能被后写的 plus/pro 抹掉")
+  // 后写那条带 supportedTools:["WebSearch"]，前一条没有 —— 合并后能力必须保留
+  assert.equal(def?.webSearch, true)
+  assert.match(table["dup-model"].tag, /联网/, "联网标签不能因为条目顺序消失")
 
-  // 匿名（无付费权益）两处都拿不到
-  assert.equal(definitionFor("dup-model", { paidIds: [] }), null)
-  assert.equal(modelTable({ paidIds: [] })["dup-model"], undefined)
+  // 匿名（无付费权益）也能拿到：可见性不再取决于目录里条目的先后顺序
+  assert.ok(definitionFor("dup-model", { paidIds: [] }), "免费档模型必须对匿名可见")
+  assert.ok(modelTable({ paidIds: [] })["dup-model"], "匿名模型表里必须有它")
   resetCatalogue()
 })
 

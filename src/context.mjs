@@ -34,6 +34,8 @@ export const CHAT_TIMEOUT_MS = 180_000
 export const STATUS_TIMEOUT_MS = 8_000
 export const CATALOGUE_TIMEOUT_MS = 6_000
 export const CATALOGUE_STALE_MS = 600_000
+// 目录刷新失败后的退避：失败期间直接用静态兜底，别每次 models() 都卡满 6.5s。
+export const CATALOGUE_FAILURE_TTL_MS = 30_000
 
 // 上游按字符计：19,000 过 / 19,600 拒（实测 25000→400 ERR_INPUT_LIMIT，18000→200）。
 // 这是「单条消息」上限；上游接受多条独立 user 消息（实测多条 user→200 且答案正确），
@@ -97,7 +99,8 @@ export const PAID_MODELS = Object.freeze([
 
 export const TAG_FREE = "匿名可用"
 export const TAG_PAID = "订阅"
-export const TAG_VISION = "能看图"
+// 注：曾经还有一个 TAG_VISION="能看图" 常量，但本通道不转发附件（见 models.mjs 的 magpieModel
+// 注释：input.image 诚实声明 false），挂着它只会诱使后来者给模型打上假标签 —— 第十一轮删除。
 export const TAG_SEARCH = "联网"
 
 export const ICON =

@@ -204,6 +204,21 @@ class Worker {
       // 管道 stdin 在无 PYTHONUTF8 的 zh-CN 机器上按 gbk 解码，会把 UTF-8 中文请求体解坏。
       env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
     })
+    // spawn 失败（ENOENT：解释器运行中被卸载 / 权限不足）时 Node 只在稍后异步派发 'error'，
+    // 而 pid 此刻已是 undefined。不在这里同步判定，第一个请求会先撞上 write EPIPE 或
+    // Cannot read properties of null（实测写坏解释器路径 → `write EPIPE`），消息里既没有
+    // ENOENT 也没有「pip install curl_cffi」→ cffiFetch 的探测缓存不失效，用户永远看不到
+    // 「请安装 python」这条清晰报错（第十一轮；第十轮只补了 channel.abort，是半个修复）。
+    // 只对真实 spawn 判定：单元测试注入的假进程没有 pid 字段，不能因此被当成「起不来」。
+    if (this.spawnImpl === spawn && !proc.pid) {
+      this.dead = true
+      proc.on?.("error", () => {}) // 稍后的 'error' 事件必须有人接，否则 uncaughtException
+      throw new ApiError(
+        `无法启动 curl_cffi 传输进程（${this.argv[0]}）：解释器不存在、不可执行或已被卸载。` +
+          "请安装 python3 并执行 pip install curl_cffi（或用插件选项 python / 环境变量 DUCKAI_PYTHON 指定解释器路径）。",
+        { status: 503, code: CODES.upstreamUnavailable },
+      )
+    }
     // kill() 时正在提交的异步写会在 stdin 上派发 EOF/ECONNRESET；不挂监听就冒泡成 uncaughtException 崩宿主。
     proc.stdin?.on("error", () => {})
     proc.stderr?.on("error", () => {})
@@ -595,7 +610,12 @@ export async function cffiFetch({ url, method = "POST", headers, body, timeoutMs
   } catch (error) {
     // 只有「解释器/依赖真的不可用」才清缓存重探；上游超时消息里也含 curl_cffi 字样，
     // 早先的正则会把每次 504 都当成依赖缺失 → 下个请求重新探测解释器（性能抖动）。
-    if (error?.code === "ENOENT" || /ENOENT|spawn|找不到可用的 python|pip install curl_cffi/i.test(String(error?.message ?? error))) {
+    // EPIPE / spawn 类写失败同属「进程根本没起来」，一并重探（第十一轮）。
+    if (
+      error?.code === "ENOENT" ||
+      error?.code === "EPIPE" ||
+      /ENOENT|EPIPE|spawn|找不到可用的 python|pip install curl_cffi/i.test(String(error?.message ?? error))
+    ) {
       resolved = null
     }
     throw error

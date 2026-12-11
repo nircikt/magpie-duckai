@@ -1,5 +1,7 @@
 // 模型目录：静态兜底 + 上游 live 目录（/duckchat/v1/models）。
 import {
+  CATALOGUE_FAILURE_TTL_MS,
+  CATALOGUE_STALE_MS,
   CHAT_BASE,
   CONTEXT_TOKENS,
   FREE_MODELS,
@@ -88,8 +90,14 @@ export function staticTable({ paidIds = [] } = {}) {
 }
 
 // 把上游目录折成内部定义；上游的 accessTier 含 "free" 即匿名可用。
-// 同 id 重复出现时统一「后写覆盖」：修前 modelTable（对象赋值，后者胜）与
-// definitionFor（find，前者胜）会给出两条不同的定义 —— 表现为「模型列表里有、对话 404」。
+// 同 id 重复出现时**逐字段合并**（第十一轮）：修前是整条覆盖，于是同一条模型在目录里出现两次
+// （上游按 accessTier 分组返回是常见形态，实测形态如 [{"id":"x","accessTier":["free"],
+// "supportedReasoningEffort":["low"],"supportedTools":["WebSearch"]}, {"id":"x","accessTier":["plus"]}]）
+// 时后一条把前一条的 free 标记、efforts、webSearch、name 全部抹掉 ——
+// ① 匿名用户看不到本该免费的模型（可见性取决于目录里条目的先后顺序）；
+// ② 能力字段丢失 → variants 消失、联网标签消失、名字退化成 id。
+// 合并规则：accessTier 取并集；字段缺失（undefined）沿用已有值；显式空数组仍然尊重
+// （上游显式给 [] = 该模型确实没有思考档，不能复活静态兜底）。
 export function adoptCatalogue(payload, { now = Date.now(), generation } = {}) {
   // 世代不一致 = 期间发生过 dispose：这份目录属于已下线的实例，丢弃（成功/失败都不记）。
   if (Number.isFinite(generation) && generation !== catalogueGeneration) return false
@@ -98,31 +106,46 @@ export function adoptCatalogue(payload, { now = Date.now(), generation } = {}) {
   for (const entry of list) {
     const id = String(entry?.id ?? "").trim()
     if (!id) continue
-    const tiers = Array.isArray(entry.accessTier) ? entry.accessTier.map((t) => String(t).toLowerCase()) : []
-    const free = tiers.includes("free")
+    const prev = byId.get(id)
+    const incoming = Array.isArray(entry.accessTier) ? entry.accessTier.map((t) => String(t).toLowerCase()) : []
+    const tiers = new Set([...(prev?.tiers ?? []), ...incoming])
     const fallback = definitionOf(id)
     const rawEfforts = entry.supportedReasoningEffort
-    // 上游显式给空数组 = 该模型确实没有思考档；不能复活静态兜底（否则宿主显示无效档位，发送即 400）。
-    const efforts = Array.isArray(rawEfforts) ? normalizeEfforts(rawEfforts) : fallback.efforts
+    // 显式空数组 = 该模型确实没有思考档；只有「字段缺失」才沿用先前的值与静态兜底。
+    const efforts = Array.isArray(rawEfforts) ? normalizeEfforts(rawEfforts) : (prev?.efforts ?? fallback.efforts)
     // 付费档位判定顺序：上游显式 tier 字段 → 静态表 → 上游 accessTier 推导 → 兜底 plus。
     // accessTier 只用于「静态表里没有的新模型」（P1-8：新付费模型此前落到兜底，付费用户看不到）；
     // 静态表已有的模型保持原档位，避免上游字段抖动把 plus 模型误升成 pro 专属。
     // 注意不能用 definitionOf 的兜底对象（它对未知 id 合成 tier:"free"，会把付费模型放给匿名）。
-    const explicitTier = ["plus", "pro"].includes(String(entry.tier ?? "").toLowerCase())
+    const explicitTierNow = ["plus", "pro"].includes(String(entry.tier ?? "").toLowerCase())
       ? String(entry.tier).toLowerCase()
       : ""
-    const staticTier = FREE_MODELS.find((m) => m.id === id)?.tier ?? PAID_MODELS.find((m) => m.id === id)?.tier ?? ""
-    const tierFromAccess = tiers.includes("plus") ? "plus" : tiers.includes("pro") ? "pro" : ""
     byId.set(id, {
       id,
-      name: String(entry.name ?? fallback.name ?? id),
-      tier: free ? "free" : explicitTier || staticTier || tierFromAccess || "plus",
-      vision: entry.supportsImageUpload === true,
-      webSearch: Array.isArray(entry.supportedTools) && entry.supportedTools.includes("WebSearch"),
+      tiers,
+      // 名字：本条给了就用本条（后写仍胜），没给就沿用前一条，最后才退到 id。
+      name: (typeof entry.name === "string" && entry.name.trim()) || prev?.name || String(fallback.name ?? id),
+      // vision 只留档：本通道不转发附件（见 magpieModel 注释），采集它是为了将来接入时不丢数据。
+      vision: entry.supportsImageUpload === true || prev?.vision === true,
+      webSearch:
+        (Array.isArray(entry.supportedTools) && entry.supportedTools.includes("WebSearch")) || prev?.webSearch === true,
       efforts,
+      explicitTier: explicitTierNow || (prev?.explicitTier ?? ""),
     })
   }
-  const models = [...byId.values()]
+  const models = [...byId.values()].map((acc) => {
+    const free = acc.tiers.has("free")
+    const staticTier = FREE_MODELS.find((m) => m.id === acc.id)?.tier ?? PAID_MODELS.find((m) => m.id === acc.id)?.tier ?? ""
+    const tierFromAccess = acc.tiers.has("plus") ? "plus" : acc.tiers.has("pro") ? "pro" : ""
+    return {
+      id: acc.id,
+      name: acc.name,
+      tier: free ? "free" : acc.explicitTier || staticTier || tierFromAccess || "plus",
+      vision: acc.vision,
+      webSearch: acc.webSearch,
+      efforts: acc.efforts,
+    }
+  })
   if (models.length === 0) return false
   catalogue = { at: now, models }
   catalogueFailureAt = 0
@@ -137,20 +160,20 @@ export function markCatalogueFailure(now = Date.now()) {
 // 契约：成功缓存 10min，失败退避 30s；失败退避期间直接用静态兜底，不再每次卡 6s。
 export function catalogueStale(now = Date.now()) {
   if (catalogue) {
-    if (now - catalogue.at < 600_000) return false
+    if (now - catalogue.at < CATALOGUE_STALE_MS) return false
     // 目录过期之后同样要吃失败退避。早先这一支直接 `return now - catalogue.at >= 600_000`，
     // catalogueFailureAt 只在 catalogue === null 时才被读 → 一旦曾经成功拿到过目录，上游目录
     // 挂掉后每次 provider.models() 都会重打 /models 并等满 6.5s deadline（BUG #152-9 在
     // 「已有过期目录」这个分支复发）。实测：t=601001 刷新失败后，catalogueStale(601002)、
     // (610000)、(631000) 全部 true（期望 30s 内 false）。
-    return !catalogueFailureAt || now - catalogueFailureAt >= 30_000
+    return !catalogueFailureAt || now - catalogueFailureAt >= CATALOGUE_FAILURE_TTL_MS
   }
-  if (catalogueFailureAt) return now - catalogueFailureAt >= 30_000
+  if (catalogueFailureAt) return now - catalogueFailureAt >= CATALOGUE_FAILURE_TTL_MS
   return true
 }
 
 export function catalogueFallback(now = Date.now()) {
-  return !catalogue || now - catalogue.at >= 600_000
+  return !catalogue || now - catalogue.at >= CATALOGUE_STALE_MS
 }
 
 // 付费可见集合 = 静态 PAID_MODELS（兜底）∪ live 目录里档位与权益匹配的条目。

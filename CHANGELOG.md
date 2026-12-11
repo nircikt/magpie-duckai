@@ -1,3 +1,14 @@
+# 1.1.11
+
+**第十一轮自检**（195 → 202 个离线单测，契约体检 71 项保持全绿）。本轮把此前只抽读的 `src/history.mjs`、`src/models.mjs`、`src/usage.mjs`、`src/context.mjs`、`src/checkin.mjs`、`src/auth.mjs`、`index.mjs`（cards/loader 全段）、`src/relay.mjs`（帧解析与流式出口）逐行审完，并用探针实测解释器缺失、重复 id 目录、n 校验三条路径，共 6 项修复：
+
+- **同 id 目录条目整条覆盖 → 丢 free 标记与能力字段**（models.mjs，P1）：`adoptCatalogue` 用 `byId.set(id, {...})` 逐条覆盖，上游按 accessTier 分组返回同一模型（`[{id:"x",accessTier:["free"],supportedReasoningEffort:["low"],supportedTools:["WebSearch"]},{id:"x",accessTier:["plus"]}]`）时后一条把前一条的 free 标记、efforts、webSearch、name 全抹掉：① 匿名用户看不到本该免费的模型（可见性取决于目录条目先后顺序）；② `variants` 消失、联网标签消失、名字退化成 id。实测（探针合成同 id 两条）：修前 `name=重复项（后者胜） variants=undefined tag=匿名可用`（无联网）；修后 `name=重复项（前者胜） variants=["low"] tag=匿名可用 · 联网 free=true`。改为逐字段合并：accessTier 取并集、字段缺失沿用已有值、显式空数组仍然尊重（不复活静态兜底）。线上当前目录 10 条无重复，此修复对现行数据零行为变化。
+- **最小间隔打点被挑战求解吞掉**（upstream.mjs，P2）：`takeChatGap` 里 `lastChatAt = Date.now()` 打在 `manager.acquire()`（挑战 GET + jsdom 求解，实测数秒）**之前**，于是「间隔」量的是 acquire 之前的时间点：两次真实 chat POST 的间隔可能只有 acquire 耗时（800ms < MINIMUM_GAP_MS=1500ms），上游最小间隔形同虚设、撞 429/418；反过来 acquire 失败（挑战 418）时又白烧一个间隔槽。改为等待（takeChatGap）与打点（markChatSent，紧贴 sendChat）分离，`__testables` 增 `markChatSent`/`gapSnapshot`。
+- **解释器不可执行时报错退化成 `write EPIPE`**（cffi-transport.mjs，P2）：spawn 失败（解释器运行中被卸载/权限不足）时 Node 只异步派发 `error`，第一个请求先撞 `write EPIPE`（实测：`Error code=EPIPE write EPIPE`），消息里既无 ENOENT 也无 `pip install curl_cffi` → 探测缓存不失效，用户永远看不到「请安装 python」。改为 spawn 后同步判 `!proc.pid` 抛 503+清晰文案（含 `pip install curl_cffi` 以便缓存失效），并给稍后的 `error` 事件挂空监听；`cffiFetch` 的缓存失效判据补 `EPIPE`。修后实测：`ApiError status=503 无法启动 curl_cffi 传输进程（...）：解释器不存在、不可执行或已被卸载。请安装 python3 并执行 pip install curl_cffi`。判定只对真实 spawn 生效，注入的假进程不受影响。
+- **`n` 校验宽松**（images.mjs，P2）：`Number(body.n)` 把 `true`/`[1]`/`"1"` 都当 1 接受，`[2]` 又报「收到 2」。改为只收整数 number，其余一律 400 并回显原始 JSON（修后：`n=true/"[1]"/"1"` → 400，`n=1` → 接受）。
+- **目录 TTL 常量漂移**（models.mjs/context.mjs，P2）：`CATALOGUE_STALE_MS` 是死常量，models.mjs 里硬写 `600_000` 两处、失败退避 `30_000` 无名字。改为引用 `CATALOGUE_STALE_MS` + 新增 `CATALOGUE_FAILURE_TTL_MS`（600s 成功 TTL / 30s 失败退避边界由测试钉住）。
+- **死常量 `TAG_VISION`**（context.mjs，P2）：本通道不转发附件（`INPUT_MODALITIES.image=false`），`def.vision` 采集后从未被消费；挂着 `"能看图"` 标签常量只会诱使后来者给模型打假标签。删除常量，并在 `adoptCatalogue` 注明 vision 仅留档。
+
 # 1.1.10
 
 **第十轮自检**（188 → 195 个离线单测，契约体检 71 项保持全绿）。本轮逐行审完剩余未深审的 `src/upstream.mjs`、`src/auth.mjs`、`src/errors.mjs`、`src/images.mjs`、`bin/transport.py`，共 15 项修复：

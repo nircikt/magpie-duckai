@@ -8,7 +8,7 @@ import { imageSizeOf } from "../src/images.mjs"
 import * as upstream from "../src/upstream.mjs"
 import { DuckAiPlugin } from "../index.mjs"
 
-const { takeChatGap, challengeLeaseError } = upstream.__testables
+const { takeChatGap, challengeLeaseError, markChatSent } = upstream.__testables
 
 test("refreshCatalogue 的 catch 不再 ReferenceError：目录拉取失败回退静态表（修前整个 provider.models() 抛错）", async () => {
   const plugin = await DuckAiPlugin({}, { fetch: async () => { throw new Error("network down") } })
@@ -19,7 +19,8 @@ test("refreshCatalogue 的 catch 不再 ReferenceError：目录拉取失败回�
 })
 
 test("takeChatGap：TimeoutError → 504（修前恒 499 用户取消）", async () => {
-  await takeChatGap(undefined) // 建立基准 lastChatAt，下一轮进入 MINIMUM_GAP_MS 等待窗
+  // 打点由 markChatSent 负责（第十一轮改动）：没有基准就不会有等待窗，必须显式打点。
+  markChatSent()
   const signal = AbortSignal.timeout(30)
   await assert.rejects(
     () => takeChatGap(signal),
@@ -28,6 +29,7 @@ test("takeChatGap：TimeoutError → 504（修前恒 499 用户取消）", async
 })
 
 test("takeChatGap：用户主动取消 → 499", async () => {
+  markChatSent()
   const controller = new AbortController()
   const pending = takeChatGap(controller.signal)
   controller.abort()

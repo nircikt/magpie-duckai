@@ -240,7 +240,12 @@ async function sendChat({ chatBase, headers, body, timeoutMs, signal }) {
   return response
 }
 
-// 串行化“取请求间隔”这一段：并发 openChatStream 不能同时看到同一个 lastChatAt 而一起冲出去。
+// 串行化「取请求间隔」这一段：并发 openChatStream 不能同时看到同一个 lastChatAt 而一起冲出去。
+// 只负责等待，**不打点**：打点由 markChatSent() 在真正发出 chat POST 之前一秒内完成。
+// 第十一轮：早先把 lastChatAt = Date.now() 写在这里，而本函数返回后还要 await manager.acquire()
+// （挑战 GET + jsdom 求解，实测可达数秒）。于是「间隔」量的是 acquire 之前的时间点，
+// 两次真实 POST 的间隔可能只有 acquire 的耗时（比如 800ms < MINIMUM_GAP_MS）→ 上游最小间隔
+// 形同虚设，撞 429/418；反过来 acquire 失败（挑战 418）时又白烧一个间隔槽。
 async function takeChatGap(signal) {
   const run = gapChain.then(async () => {
     if (signal?.aborted) throw cancelError(signal)
@@ -265,10 +270,14 @@ async function takeChatGap(signal) {
       })
     }
     if (signal?.aborted) throw cancelError(signal)
-    lastChatAt = Date.now()
   })
   gapChain = run.catch(() => {})
   return run
+}
+
+// 真正发出的那一刻才记间隔基准（紧挨着 sendChat，见 openChatStream）。
+function markChatSent() {
+  lastChatAt = Date.now()
 }
 
 // chat：取挑战 → 发请求 → 提交滚动挑战；418 ERR_CHALLENGE 自动换新挑战重试一次。
@@ -307,6 +316,8 @@ export async function openChatStream({
       attempt < 2 ? body : buildChatBody({ history, model, reasoningEffort: "", webSearch: false, image })
     let response
     try {
+      // 间隔基准在「真要发」的这一刻才打点（见 takeChatGap 注释）：acquire 耗时与失败都不算。
+      markChatSent()
       response = await sendChat({
         chatBase,
         headers: buildChatHeaders({ authorization, userAgent, challengeHeader: lease.header }),
@@ -371,7 +382,7 @@ export async function openChatStream({
 }
 
 // 离线回归测试注入用（takeChatGap 的 499/504 分类、challengeLeaseError 的本地失败分流）。
-export const __testables = { takeChatGap, challengeLeaseError }
+export const __testables = { takeChatGap, challengeLeaseError, markChatSent, gapSnapshot: () => lastChatAt }
 
 const CATALOGUE_HEADERS = {
   accept: "application/json",
