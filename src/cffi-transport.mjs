@@ -612,7 +612,7 @@ const workers = new Map() // proxyKey -> Worker
 export async function cffiFetch({ url, method = "POST", headers, body, timeoutMs = 180_000, impersonate = IMPERSONATE, proxy, signal } = {}) {
   const argv = await resolvePython()
   if (!argv) {
-    // BUG #258：早先是裸 Error（无 status）→ errorResponseOf 回落 index.mjs 的 503
+    // BUG #272：早先是裸 Error（无 status）→ errorResponseOf 回落 index.mjs 的 503
     // upstream_unavailable，宿主网关把它当「上游临时故障」指数退避重试（实测 again
     // 1000→2000→4000→8000→16000，白烧 ~31s），而解释器缺失是确定性本地配置错误，
     // 且 PYTHON_MISS_TTL_MS=30s 负缓存窗口内每次重试都必然同样失败。

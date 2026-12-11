@@ -1,4 +1,4 @@
-// 第二十三轮自检 · BUG #258：本地依赖缺失（python / curl_cffi）被归成 503 upstream_unavailable，
+// 第二十三轮自检 · BUG #272：本地依赖缺失（python / curl_cffi）被归成 503 upstream_unavailable，
 // 宿主网关按「上游临时故障」指数退避重试（实测 again=1000→2000→4000→8000→16000，白烧 ~31s），
 // 而这是确定性本地配置错误，且负缓存 30s 内重试必失败 —— 必须 fail-fast。
 // 判据：本地依赖缺失 → 502 + retryHint:"client-rejected"（网关只对 503 退避，502 全天 21 次无 again）。

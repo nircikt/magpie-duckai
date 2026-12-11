@@ -2,7 +2,7 @@
 
 **第二十三轮自检**（279 → 283 个离线单测）。这一轮把「插件自己的环境问题」和「上游的临时故障」分开——前者重试一万次也不会好，却被当成后者反复重试。
 
-- **BUG #258：本地依赖缺失被归成 503，宿主网关指数退避白烧 ~31 秒**（`src/cffi-transport.mjs`，实测）。python 解释器或 curl_cffi 缺失时，插件回 `503 upstream_unavailable`。宿主网关对 503 一律按「上游临时故障」重试，实测同一请求连发 7 次：`again=1000 → 2000 → 2000 → 4000 → 8000 → 16000`，累计约 31 秒，而 `PYTHON_MISS_TTL_MS=30s` 的负缓存窗口内**每一次重试都必然同样失败**。这是确定性的本地配置错误，不是上游抖动。
+- **BUG #272：本地依赖缺失被归成 503，宿主网关指数退避白烧 ~31 秒**（`src/cffi-transport.mjs`，实测）。python 解释器或 curl_cffi 缺失时，插件回 `503 upstream_unavailable`。宿主网关对 503 一律按「上游临时故障」重试，实测同一请求连发 7 次：`again=1000 → 2000 → 2000 → 4000 → 8000 → 16000`，累计约 31 秒，而 `PYTHON_MISS_TTL_MS=30s` 的负缓存窗口内**每一次重试都必然同样失败**。这是确定性的本地配置错误，不是上游抖动。
   - 修前实测（`tests/audit-round23.test.mjs`，注入不存在的解释器路径）：`error.status=503`、`retryHint` 为空、`errorResponseOf(error).status=503`。线上同形证据（`routing/2026-12-11.jsonl`，20:54:04–20:54:43）：7 条 503「找不到可用的 python 解释器」带 `again` 指数退避。
   - 根因两处：① `ensureProc()` 的 spawn 失败分支显式写 `{status:503, code:upstreamUnavailable}`；② `cffiFetch()` 在 `resolvePython()` 返回空时抛**裸 Error**（无 status），被 `errorResponseOf` 回落到 `index.mjs` 的 503 兜底。
   - 修复：两处统一为 `502 + CODES.upstreamError + retryHint:"client-rejected"`。选 502 的依据是实测的网关行为——同日 duckai 的 502 共 21 次、`again` 全空，而 503 共 12 次、11 次带 `again`：**网关只对 503 退避**。语义也更准确：不是上游不可用，而是本机环境不满足，装好 python 立刻恢复。报错文案一字未改（仍是「请安装 python3 并执行 pip install curl_cffi」），`invalidatePython()` 的负缓存失效判据按 message 匹配，不受影响。
