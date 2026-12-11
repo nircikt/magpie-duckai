@@ -9,7 +9,7 @@
 - **多匿名账号**：重复启用可创建多个匿名账号，配合不同代理分散出口额度。
 - **流式与非流式对话**：OpenAI 兼容 `chat.completion` / `chat.completion.chunk`，带 usage 估算。
 - **联网搜索**：透传 duck.ai 的 WebSearch 工具（`web_search: true` 或 tools 里带 `web_search`）。
-- **思考档位**：`reasoning_effort`（none / low / medium）按模型能力自动夹取，不支持的档位不发。思考轨如实回传：上游 `role:"reasoning"` 的增量摘要聚合进 `reasoning_content`（流式逐帧下发、非流式给完整摘要），不再被静默丢弃。
+- **思考档位**：`reasoning_effort`（none / low / medium）按模型能力自动夹取，不支持的档位不发。思考轨如实回传：上游 `role:"reasoning"` 的增量摘要聚合进 `reasoning_content`（流式逐帧下发、非流式给完整摘要），不再被静默丢弃；流式与非流式同源——整段思考只有末尾完整摘要、没有有效增量时，流式也补发摘要，不会一路 200 一路误报 502「空回答」。
 - **图像生成**：`POST /v1/images/generations`，一次一张，返回 base64（回包 `data[].size` 是按图片字节头实测的真实像素，当前上游实测 1254×1254 JPEG）。上游不接受尺寸参数：`size` 只允许省略或 `auto`，传具体尺寸会明确 400。`prompt` 与对话同一套输入预算：超过 19000 字符自动夹取（保头保尾、带省略标记），不再撞上游 `ERR_INPUT_LIMIT`。`model` 可省略，前缀归一化与对话一致（`duckai/`、`duck.ai/`、`duckduckgo/` 大小写不敏感都剥）。
 - **动态模型目录**：启动后自动读取上游 `/duckchat/v1/models`，读不到时回退内置静态表。`GET /v1/models` 列表与 `GET /v1/models/{id}` 单模型查询（OpenAI `models.retrieve`）都实现：已知模型回 200 model 对象，未知回 404 `model_not_found`（id 带 `duckai/` 前缀或裸 id 均可）。
 - **额度与活动权益**：账号卡片显示订阅计划、付费模型解锁数、官方额度窗口（6 小时 / 日 / 周 / 月）与活动赠送余额；匿名账号显示免费额度说明（每日 00:00 UTC 重置）。
@@ -88,7 +88,7 @@ Duck.ai 的免费/订阅额度在 **UTC 0 点**重置。插件的「签到」= �
 ```bash
 # 这两个命令要一份完整克隆：npm 包按 files 字段只发运行期文件，
 # 装出来的包里没有 tests/ 与 scripts/（在 node_modules 里跑 npm test 会找不到用例）。
-npm test            # 261 个离线单测（含传输层假进程并发回归、契约回归）
+npm test            # 267 个离线单测（含传输层假进程并发回归、契约回归）
 npm run check       # 71 项契约体检：manifest / 插件契约（config、auth、loader、cardActions）
                     # / 源码级不变量（指纹同源、控制标记、编码卫生）/ 密钥扫描 / 环境
 ```

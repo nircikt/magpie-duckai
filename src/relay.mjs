@@ -580,7 +580,14 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
             if (read.kind === "error") throw errorFromFrame(read.payload)
             if (read.kind === "ui" && read.name) uiNames.add(read.name)
             if (read.limitReached) limitReached = true
-            if (read.kind === "reasoning" && !read.final) sendReasoning(read.reasoning)
+            if (read.kind === "reasoning") {
+              if (!read.final) sendReasoning(read.reasoning)
+              // done 完整摘要：增量已实时下发就跳过（防重复）；但若整段思考只有摘要、
+              // 没有有效增量（增量缺失或全空白），非流式 collectFrames 会用摘要回 200，
+              // 流式也必须补发——否则同一份上游产出流式误报 502「空回答/换代理」、非流式
+              // 200，两路结论相反（第二十轮实测：仅 done 摘要 → 流式 502、非流式 reasoning_len=6）。
+              else if (!sentReasoning) sendReasoning(read.reasoning)
+            }
             if (read.kind === "text") {
               if (read.reasoning) sendReasoning(read.reasoning)
               sendText(read.text)

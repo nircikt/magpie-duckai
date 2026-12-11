@@ -1,3 +1,12 @@
+# 1.1.20
+
+**第二十轮自检**（261 → 267 个离线单测，契约体检 71 项保持全绿）。这一轮把第十九轮的思考轨修复往流式/非流式一致性上收口，抓出一个两路结论相反、且文案误导用户的缺陷。
+
+- **P1：只有末尾完整摘要、没有有效增量时，流式误报 502「空回答/换代理」，非流式却 200**（`src/relay.mjs`，实测）：第十九轮让 `streamToOpenAI` 对 `role:"reasoning"` 的 `done` 完整摘要（`final:true`）一律跳过，以防与已下发的 `text-delta` 增量重复。但当整段思考**只有**末尾摘要、没有有效增量（增量帧缺失，或增量全是空白被 `sendReasoning` 的 `!text.trim()` 挡掉）时，`sentReasoning` 恒为 false、`sawText` 也 false → 流式走到 `!sawText && !sentReasoning` 分支误抛 502 `EMPTY_ANSWER`，文案是「上游这次没有返回文本：可能是出口被风控或额度已用尽，换个代理线路或稍后重试」。而同一份上游产出，非流式 `collectFrames` 用 `final` 摘要替换增量累积 → `reasoning="完整推理摘要"`、`empty=false` → 200。
+  - 修前实测（离线纯函数，r20-probe3）：仅 `done` 摘要 → 非流式 `empty=false reasoning_len=6`、流式 `reasoning_len=0` + 502 错误帧；空白增量 + `done` 摘要 → 非流式 `reasoning="完整推理摘要"`、流式 `reasoning_len=0` + 502。两路结论相反，502 文案把用户支去换代理（真因根本不是代理）。
+  - 修复：`final` 摘要改为**仅在尚未发过任何 reasoning 时补发**（`else if (!sentReasoning) sendReasoning(read.reasoning)`）。增量已实时下发 → `sentReasoning=true` → 跳过摘要（防重复，第十九轮性质保留）；增量缺失/全空白 → `sentReasoning=false` → 补发摘要，与非流式同源。
+  - 修后实测：仅 `done` 摘要 → 流式 `reasoning_len=6`、无错误帧；空白增量 + 摘要 → 流式 `reasoning_len=6`、无错误帧；有效增量 + 摘要 → 流式仍只发增量 `AB`、摘要不重复（防重复回归通过）；纯空白思考轨（增量与摘要都空白）→ 两路一致判空 502。
+
 # 1.1.19
 
 **第十九轮自检**（249 → 261 个离线单测，契约体检 71 项保持全绿）。这一轮盯思考轨与参数边界，抓出一个影响所有思考模型的功能缺陷和一个前缀归一化不一致。
