@@ -66,6 +66,23 @@ export function cancelError(signal) {
 // 418 裸传（宿主不认识的状态码）；网络失败给 502 而不是 503+kept。
 function challengeLeaseError(error, signal) {
   if (signal?.aborted) return cancelError(signal)
+  // BUG #257：传输层已经分好类的「取消 / 超时」必须原样带出去，不能再降级成 503。
+  // 实测（tests/audit-round22.test.mjs，注入 fetchImpl 抛 ApiError(499)）：修前
+  //   chatCalls=2 → status=503 upstream_unavailable "连不上挑战端点（网络或代理不可用）：请求已被取消"
+  // 而路由日志里对应的是真实事故形态
+  //   {"id":"duckai","status":503,"ms":5601,"again":1000,"error":"Duck.ai: 连不上上游：请求已被取消"}
+  // 三条 503 各自带来 again=1000/2000 的网关重试 —— 用户点了停止，插件回一个「上游不可用」，
+  // 网关按 failRate 指数退避又发了两轮，白烧额度也白占一条 maxConcurrency=1 的出口。
+  // skill §4「499 是用户取消，别当失败」+ §8 A1「错误路径必须以真实状态码抛出」。
+  const passthrough = Number(error?.status)
+  if (passthrough === 499 || passthrough === 504) {
+    return new ApiError(String(error?.message ?? "挑战请求被中断").slice(0, 200), {
+      status: passthrough,
+      code: passthrough === 499 ? CODES.invalidRequest : CODES.upstreamTimeout,
+      // 取消不是账号问题，也绝不能让宿主把账号标失效。
+      signIn: "kept",
+    })
+  }
   // 本地求解类失败（jsdom 挂 / 非法 base64 / 结果缺失 / 版本解析失败）不是「上游不可用、重试就好」：
   // 早先 ChallengeError 的默认 status 502 落到下面的兜底 → 503+upstream，网关无限重试、
   // 每次重试再跑一遍注定失败的求解，运维看到的还是「上游不可用」（第十轮按 type 分流 fail-fast）。
@@ -334,7 +351,7 @@ export async function openChatStream({
     // acquire() 必须映射后再抛：见 challengeLeaseError 注释（挑战端点不带账号凭据）。
     let lease
     try {
-      lease = await manager.acquire({ reason: `chat:${model}` })
+      lease = await manager.acquire({ reason: `chat:${model}`, signal })
     } catch (error) {
       throw challengeLeaseError(error, signal)
     }
@@ -367,6 +384,19 @@ export async function openChatStream({
     } catch (error) {
       lease.release()
       if (signal?.aborted) throw cancelError(signal)
+      // BUG #257（同一条错误的第二个降级点）：传输层抛出来的 ApiError 已经分好类了
+      // （499 用户取消 / 504 传输超时 / 502 传输串线或元数据异常），这里一律重包成
+      // 503 upstream_unavailable 会把 499 变成「可重试」——网关据此又发两轮，
+      // 实测路由日志 {"status":503,"again":1000,"error":"...请求已被取消"}。原样透传。
+      const transportStatus = Number(error?.status)
+      if (transportStatus === 499 || transportStatus === 504 || transportStatus === 502) {
+        throw new ApiError(String(error?.message ?? "上游请求被中断").slice(0, 200), {
+          status: transportStatus,
+          code: error?.code || (transportStatus === 502 ? CODES.upstreamError : CODES.upstreamTimeout),
+          retryHint: String(error?.retryHint ?? ""),
+          signIn: transportStatus === 499 ? "kept" : String(error?.signIn ?? ""),
+        })
+      }
       throw new ApiError(`连不上上游：${String(error?.message ?? error).slice(0, 200)}`, {
         status: 503,
         code: CODES.upstreamUnavailable,

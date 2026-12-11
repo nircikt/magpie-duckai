@@ -404,7 +404,7 @@ export class ChallengeManager {
   async acquire(options = {}) {
     const release = await this._mutex.acquire();
     try {
-      const header = await this._ensureSolvedLocked(options.reason);
+      const header = await this._ensureSolvedLocked(options.reason, options.signal);
       const source = this._lastSolveSource;
       this._solved = null; // consumed by this request
       let released = false;
@@ -532,7 +532,7 @@ export class ChallengeManager {
   // ---------------------------------------------------------------- internals
 
   /** @returns {Promise<string>} */
-  async _ensureVersionLocked() {
+  async _ensureVersionLocked(signal) {
     const { value, at } = this._version;
     if (value && Date.now() - at < this.versionTtlMs) return value;
     let lastError;
@@ -542,6 +542,7 @@ export class ChallengeManager {
         const res = await this._fetchWithTimeout(
           `${this.baseUrl}/`,
           {
+            ...(signal ? { signal } : {}),
             headers: {
               'user-agent': this.userAgent,
               accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -573,12 +574,14 @@ export class ChallengeManager {
   }
 
   /** GET /duckchat/v1/status with `x-vqd-hash-1: initial` and buffer the returned challenge. */
-  async _fetchStatusChallengeLocked() {
-    const version = await this._ensureVersionLocked();
+  async _fetchStatusChallengeLocked(signal) {
+    const version = await this._ensureVersionLocked(signal);
     this._stats.statusFetches += 1;
     const res = await this._fetchWithTimeout(
       `${this.baseUrl}/duckchat/v1/status`,
       {
+        // BUG #257：调用方的取消信号必须一路传到这里（见 _fetchWithTimeout 注释）。
+        ...(signal ? { signal } : {}),
         headers: {
           'user-agent': this.userAgent,
           accept: 'application/json',
@@ -826,7 +829,7 @@ export class ChallengeManager {
   }
 
   /** @returns {Promise<string>} */
-  async _ensureSolvedLocked(reason) {
+  async _ensureSolvedLocked(reason, signal) {
     if (this._solved && Date.now() - this._solved.at > this.challengeTtlMs) {
       this._solved = null; // stale: upstream challenge windows are short
     }
@@ -845,7 +848,7 @@ export class ChallengeManager {
     let source = 'rolling';
     if (!this._pending) {
       this.logger?.debug?.('[duck:challenge] fetching fresh challenge from /status', { reason });
-      await this._fetchStatusChallengeLocked();
+      await this._fetchStatusChallengeLocked(signal);
       source = 'status';
     }
     const pending = this._pending;
@@ -886,10 +889,32 @@ export class ChallengeManager {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('timeout')), Math.max(1000, timeoutMs));
     if (typeof timer.unref === 'function') timer.unref();
+    // BUG #257：早先这里 `{ ...init, signal: controller.signal }` 把调用方的 signal **整个覆盖**掉，
+    // 于是宿主 abort（用户点停止 / 网关放弃）根本传不到传输层：cffi 的工作进程还在跑完这一次
+    // 挑战请求，Node 这边只能等它自己超时；而且取消后抛出来的错误被下面的 catch 一律包成
+    // network_error → challengeLeaseError 再降级成 503 upstream_unavailable → 网关按 failRate
+    // 又重试两轮（路由日志实测 {"status":503,"again":1000,"error":"...请求已被取消"}）。
+    // 两个 signal 必须合并：宿主取消立刻生效，自己那份超时仍然兜住无 signal 的调用方。
+    const callerSignal = init && init.signal;
+    const signal =
+      callerSignal && typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([controller.signal, callerSignal])
+        : callerSignal || controller.signal;
     try {
-      return await this.fetchImpl(url, { ...init, signal: controller.signal });
+      return await this.fetchImpl(url, { ...init, signal });
     } catch (error) {
       const message = String((error && error.message) || error);
+      // 传输层已经分好类的「取消 / 超时」原样带出去：状态码进 ChallengeError.status，
+      // 由 challengeLeaseError 透传成 499/504，不再伪装成「上游不可用」触发重试。
+      const carried = Number(error && error.status);
+      if (carried === 499 || carried === 504) {
+        throw new ChallengeError(`request to ${url} failed: ${message}`, {
+          type: carried === 499 ? 'canceled' : 'timeout',
+          status: carried,
+          retriable: false,
+          cause: error
+        });
+      }
       throw new ChallengeError(`request to ${url} failed: ${message}`, {
         type: 'network_error',
         retriable: true,
