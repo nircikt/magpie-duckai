@@ -63,6 +63,19 @@ check("repository 指向 nircikt/magpie-duckai", /github\.com\/nircikt\/magpie-d
 check("magpie.name 存在", Boolean(pkg.magpie?.name), pkg.magpie?.name)
 check("magpie.summary 中英都有", Boolean(pkg.magpie?.summary?.zh) && Boolean(pkg.magpie?.summary?.en))
 check("magpie.maxConcurrency 是正整数", Number.isInteger(pkg.magpie?.maxConcurrency) && pkg.magpie.maxConcurrency > 0, String(pkg.magpie?.maxConcurrency))
+// 三处并发声明必须对齐（第二十六轮）：package.json magpie.maxConcurrency（元数据）、
+// index.mjs auth.maxConcurrency（宿主运行时实际采纳值）、cffi-transport POOL_SIZE（每出口 worker 池）。
+// B6 把运行时与池改成 2 时漏改 package.json 元数据（仍 1）——宿主虽采运行时值（活体真并行已证），
+// 但元数据漂移会误导工具与未来宿主版本。单改任何一边都会让「并发 N」名实不符。
+check(
+  "并发三处对齐（package.magpie ↔ index.auth ↔ transport.POOL_SIZE）",
+  (() => {
+    const auth = Number(/maxConcurrency:\s*(\d+)/.exec(read("index.mjs"))?.[1])
+    const pool = Number(/POOL_SIZE\s*=\s*(\d+)/.exec(read("src/cffi-transport.mjs"))?.[1])
+    return pkg.magpie?.maxConcurrency === auth && auth === pool
+  })(),
+  `package=${pkg.magpie?.maxConcurrency} auth=${/maxConcurrency:\s*(\d+)/.exec(read("index.mjs"))?.[1]} pool=${/POOL_SIZE\s*=\s*(\d+)/.exec(read("src/cffi-transport.mjs"))?.[1]}`,
+)
 check(
   "magpie.icon 是合法 SVG data URL",
   (() => {

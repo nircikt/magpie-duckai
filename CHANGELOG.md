@@ -1,3 +1,16 @@
+# 1.1.27
+
+**第二十六轮全面自检**（302 → 303 个离线单测，体检 71 → 72 项）。换未深审面复核：index.mjs 请求全路径、relay.mjs 流转换、transport.py Python 侧、errors.mjs 分类、契约漂移。发现并修复一处并发元数据漂移，其余无 bug。
+
+- **修复：并发声明三处对齐**（`package.json` + `scripts/check.mjs`）。B6（1.1.25）把运行时 `index.mjs auth.maxConcurrency` 与 `cffi-transport POOL_SIZE` 改成 2 时，漏改 `package.json magpie.maxConcurrency`（仍 1）。宿主实际采纳运行时 auth 值（活体真并行已证 wall<sum），但包元数据漂移会误导工具与未来宿主版本。现在三处统一为 2，并新增体检不变式「并发三处对齐（package.magpie ↔ index.auth ↔ transport.POOL_SIZE）」+ `tests/audit-round26.test.mjs` 回归，单改任何一边即红，杜绝再漂移。
+- **静态复核（均无 bug）**：
+  - index.mjs relayChat/relayImage：lease 全四路释放、取消 499 与超时 504 分流、signIn 头四出口统一、空回答/图像/组件三类 422/502 判定一致、model 校验两端点契约对齐。
+  - relay.mjs：streamToOpenAI 与 collectFrames 两路同源（reasoning 判空、sawImage/uiNames 优先级、finish_reason length/stop、usage 默认开）；withIdleWatchdog 背压基准重置与 idleMs 夹取正确。
+  - transport.py：UTF-8 强制、cookie 每请求清空防串号、(连接 15s, 读 timeout) 双段超时、流中断补 SSE 错误帧 + END、连接类错误才丢 session（429 保留复用）。
+  - errors.mjs：unwrapEnvelope 数组信封 + denestMessage 双层剥壳 + parseUpstreamBody 分类链完整。
+- **活体五路径全过**：reasoning 模型 gpt-5.4-mini low → 200 答案正确（9.9）；多轮历史 → 200 正确召回「小明」；GET /v1/models → 200 count=114；tools 参数被忽略不报错 → 200；GET /v1/models/{id} → 200。
+- 验证：`tests 303/303`、`check 72/72`；网关非流式/流式/错误模型/真并行全绿。
+
 # 1.1.26
 
 **第二十五轮全面自检**（300 → 302 个离线单测）。重点复核 1.1.25 七项新代码的边界与并发正确性，活体四组探针全过，另加固一处看门狗防御缺口。
