@@ -113,9 +113,12 @@ export async function* withIdleWatchdog(source, { idleMs = 120_000, onCancel, si
   const iterator = source[Symbol.asyncIterator]()
   // idleMs 夹进 [1ms, 2^31-1]：超过 2^31-1 时 setTimeout 溢出成 1ms（Node 打
   // TimeoutOverflowWarning: "does not fit into a 32-bit signed integer"），
-  // 叠加下面的截止期计算就是立即误杀。下界只挡 0/负数/NaN（那些回落成默认 120s），
-  // 不能设成 1s：离线回归要用 idleMs=30 这种小窗口才测得动看门狗。
-  const windowMs = Math.min(Math.max(Number(idleMs) || 120_000, 1), 2 ** 31 - 1)
+  // 叠加下面的截止期计算就是立即误杀。0/负数/NaN 都回落成默认 120s——负数是 truthy，
+  // 早先 `Number(idleMs) || 120_000` 挡不住它，被 Math.max(-5,1) 夹成 1ms → 全部流瞬间 504
+  // （实测 idleMs:-5 → 11ms 内抛「上游流空闲超时」，源每 10ms 出一帧都输给 1ms 窗口）。
+  // 下界夹 1 只服务于「确实是正数」的调用方：离线回归要用 idleMs=30 才测得动看门狗。
+  const idleNumber = Number(idleMs)
+  const windowMs = Math.min(Math.max(Number.isFinite(idleNumber) && idleNumber > 0 ? idleNumber : 120_000, 1), 2 ** 31 - 1)
   let timer
   let wake
   // 只有真实数据帧把 lastRealAt 推后（keepalive 不续期，C7）；
@@ -320,6 +323,10 @@ export function readFrame(raw) {
   const type = typeof body.type === "string" ? body.type : typeof env.type === "string" ? env.type : ""
   const envStatus = Number(body.status) || Number(env.status) || 0
   const envMessage = typeof env.message === "string" ? env.message : ""
+  // error 键是字符串的形状（{"error":"boom"}）：body 层 parseUpstreamBody 明确认这种形状
+  // （errors.mjs 的 message 候选第一条），帧层不认就会 isError 全假 → role 空 → textOf 空 →
+  // kind:"ignored"，错误被静默吞掉、退化成 502 通用空回答（第九轮补齐，两层同源）。
+  const stringError = typeof body.error === "string" && body.error
   const isError =
     action === "error" ||
     type === "error" ||
@@ -327,12 +334,16 @@ export function readFrame(raw) {
     (envStatus >= 400 && (envMessage || type)) ||
     // {error:{message:"..."}} 这种「只有内层文案」的形状：只认 error 键下的内层，
     // 不能一律认 data 键（生图 ui-component 的 data 里带 message 是正常进度帧）。
-    (nested && envMessage && body.error && typeof body.error === "object")
+    (nested && envMessage && body.error && typeof body.error === "object") ||
+    Boolean(stringError)
   if (isError) {
     // payload 要把内层的 type/message/status 提到顶层：errorFromFrame 走
     // parseUpstreamBody → apiErrorFromUpstream(Number(body.status) || 502, raw)，
     // 字段在顶层才分类得对（否则 429 会退化成 502 通用错误）。
-    return { kind: "error", payload: nested ? { ...body, ...env } : body }
+    return {
+      kind: "error",
+      payload: nested ? { ...body, ...env } : stringError ? { ...body, message: stringError } : body,
+    }
   }
   const role = typeof body.role === "string" ? body.role : ""
   if (role === "generated-image" || role === "partial-image" || role === "ui-component") {
@@ -350,7 +361,12 @@ export function readFrame(raw) {
     const { content, markers } = splitTailMarkers(textOf(body))
     const limitReached = markers.includes("LIMIT_CONVERSATION")
     if (!content.trim() && markers.includes("[DONE]")) return { kind: "terminal", limitReached }
-    if (content) return { kind: "text", text: content, reasoning, limitReached }
+    if (content) {
+      // 与裸文本路径同源：JSON 帧正文非空但帧尾带 [DONE] 时也要给 terminal
+      //（早先两条路径对同一形态「你好[DONE]」结论相反——裸文本给 terminal:true、
+      // JSON 只给 text，终结只能靠后续裸 [DONE] 帧或断流兜底，多等一轮 IO）。
+      return { kind: "text", text: content, reasoning, limitReached, terminal: markers.includes("[DONE]") || undefined }
+    }
     if (reasoning) return { kind: "reasoning", reasoning, limitReached }
   }
   return { kind: "ignored" }

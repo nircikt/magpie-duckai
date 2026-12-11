@@ -12,8 +12,13 @@
 // ④ 写后复核（第五轮）：以磁盘读回的内容为准，不以 save() 的返回值为准。Windows 上 rename
 //    覆盖「正被另一进程读取」的目标会 EPERM；修前 save() 只删 tmp 返回 false，claimToday 不看
 //    返回值照样报 claimed:true —— 实测并发读者 0ms 节流时 EPERM 率 44.7%、1ms 节流 0.7%，
-//    双进程场景「自报 100/100、实际落盘 99/100」。现在写失败重试 3 次，仍失败返回
-//    persisted:false，checkin 层据此报 failed，绝不虚报「已确认 / 连续 N 天」（陷阱 #96）。
+//    双进程场景「自报 100/100、实际落盘 99/100」。现在写失败重试 8 次（第九轮起：注释与实现对齐，
+//    早先注释写 3 实为 8），仍失败返回 persisted:false，checkin 层据此报 failed，绝不虚报
+//    「已确认 / 连续 N 天」（陷阱 #96）。
+// ⑥ 读失败 ≠ 不存在（第九轮）：load() 对「文件存在但读失败」（Windows AV/索引器独占句柄的
+//    EBUSY/EPERM 是现实场景）返回 null，claimToday 的写分支据此跳过本轮。早先 catch 返回 {}，
+//    瞬时读错误 → 单键账本覆盖落盘，整本账号记录无声消失且不留副本（原文件并没有损坏，
+//    quarantineCorrupt 只覆盖「解析失败」）。
 // ⑤ 锁不得阻塞宿主（第五轮）：claimToday 是同步函数、被 async 钩子直接调用，早先 400×5ms 的
 //    Atomics.wait 实测同步阻塞宿主进程 2323/2360ms —— magpie 网关是单进程多插件，这段时间里
 //    所有 provider 请求、在飞的 SSE 流、GUI 调用一起停摆（1ms 间隔 setInterval 增量 0 次）。
@@ -87,7 +92,10 @@ function load() {
     if (!existsSync(FILE)) return {}
     raw = readFileSync(FILE, "utf8")
   } catch {
-    return {}
+    // 读失败（EBUSY/EPERM/共享冲突）≠ 账本不存在：返回 null 让调用方不进入写分支。
+    // 早先 catch 返回 {}，claimToday 会以「单键账本」覆盖落盘——整本账号记录被一个
+    // 瞬时 IO 错误静默抹掉，且此时原文件并未损坏，quarantineCorrupt 不会留副本（第九轮修复）。
+    return null
   }
   if (!String(raw).trim()) return {}
   try {
@@ -258,10 +266,15 @@ export function claimToday(key, { now = new Date() } = {}) {
   const locked = acquireLock()
   try {
     let streak = 0
-    // 写失败/复核不通过就重来一轮（重读 → merge → 写 → 复核），最多 3 次。
+    // 写失败/复核不通过就重来一轮（重读 → merge → 写 → 复核），最多 8 次。
     for (let attempt = 0; attempt < 8; attempt++) {
       // ② 落盘前重读磁盘并 merge：别的进程在这期间写入的记录不会被内存快照覆盖掉。
       const fresh = load()
+      // 读失败这轮绝不写：fresh 为 null 意味着磁盘现状未知，拿 {} 兜底会写单键账本覆盖整本。
+      if (fresh === null) {
+        sleepSync(2)
+        continue
+      }
       const current = ownRecord(fresh, id) ?? {}
       if (current.day === day) {
         return { claimed: false, persisted: true, streak: Number(current.streak) || 0, record: current }
@@ -286,6 +299,10 @@ export function claimToday(key, { now = new Date() } = {}) {
         const expectedKeys = Object.keys(expected)
         for (let repair = 0; repair < 10; repair++) {
           const snapshot = load()
+          if (snapshot === null) {
+            sleepSync(2)
+            continue
+          }
           const missing = expectedKeys.filter((k) => !Object.hasOwn(snapshot, k))
           if (!missing.length) break // 已收敛：磁盘上有我们该负责的全部键
           if (!save({ ...expected, ...snapshot })) {
@@ -293,8 +310,23 @@ export function claimToday(key, { now = new Date() } = {}) {
             continue
           }
           const verify = load()
-          if (expectedKeys.every((k) => Object.hasOwn(verify, k))) break
+          // 收敛判据不止「键都在」：我们自己的键还得仍是我们写的 day/streak
+          //（并发写者重写同键时以磁盘为准，但那在收敛意义上不算完成）。
+          const own = verify && typeof verify === "object" ? ownRecord(verify, id) : null
+          if (verify && expectedKeys.every((k) => Object.hasOwn(verify, k)) && own && own.day === day) break
           sleepSync(2) // 补写又被盖掉了：让别的进程放手再来一轮
+        }
+        // 循环耗尽仍未收敛：不静默。键丢失对调用方与运维必须可观测（陷阱 #96 的流水不能悄悄缺页）。
+        const finalState = load()
+        if (finalState && typeof finalState === "object") {
+          const stillMissing = expectedKeys.filter((k) => !Object.hasOwn(finalState, k))
+          if (stillMissing.length) {
+            console.error(
+              `[duckai] 签到账本并集补写 10 轮未收敛，仍有 ${stillMissing.length} 个键未落盘（并发写者覆盖）：${stillMissing
+                .slice(0, 8)
+                .join(", ")}${stillMissing.length > 8 ? " 等" : ""}`,
+            )
+          }
         }
         return { claimed: true, persisted: true, streak, record }
       }
@@ -310,3 +342,6 @@ export function claimToday(key, { now = new Date() } = {}) {
 export function checkinFile() {
   return FILE
 }
+
+// 离线回归测试注入用（load 的三种结果：{} 不存在 / null 读失败 / 解析失败隔离后 {}）。
+export const __testables = { load }

@@ -1,3 +1,19 @@
+# 1.1.9
+
+**第九轮自检**（178 → 188 个离线单测，契约体检 71 项保持全绿）发现的 11 项修复。本轮首次逐行审完 `src/relay.mjs`、`src/challenge.mjs`、`src/state.mjs`、`src/checkin.mjs`、`src/cffi-transport.mjs` 全文（前几轮只抽查过）：
+
+- **签到账本读失败不再伪装成空账本**（state.mjs，P1）：`load()` 对「文件存在但读失败」（Windows AV/索引器独占句柄的 EBUSY/EPERM 是现实场景）早先 `catch { return {} }`，claimToday 会以「单键账本」覆盖落盘——一次瞬时 IO 错误静默抹掉全部账号的 streak 历史，且此时原文件并未损坏、`quarantineCorrupt` 不会留副本，并集补写也救不回（没有任何进程目睹过被抹的键）。现在读失败返回 `null`，写分支跳过本轮（读失败时 `claimToday` 返回 `persisted:false`，绝不虚报）。
+- **并集补写不收敛不再静默**（state.mjs，P2）：补写循环 10 轮耗尽仍未收敛时，早先与「已收敛」返回完全相同、零信号；现在 `console.error` 输出缺失键数量与列表（陷阱 #96 的流水不能悄悄缺页）。收敛判据同时升级：除了「键都在」，我们自己的键还必须仍是本轮写的 `day`。
+- **注释与实现对齐**（state.mjs，P2）：主循环注释「最多 3 次」实为 8 次，文件头同步更正。
+- **`idleMs` 负值不再把看门狗夹成 1ms**（relay.mjs，P2）：早先 `Number(idleMs) || 120_000` 挡不住 truthy 的负数，`Math.max(-5,1)` 夹成 1ms → 实测 `idleMs:-5` 时 11ms 内抛 504「上游流空闲超时」，源每 10ms 出一帧都输给窗口。现在 0/负数/NaN 一律回落默认 120s（`Number.isFinite(n) && n > 0` 才采用调用值）。
+- **JSON 帧尾 `[DONE]` 的 terminal 不再丢失**（relay.mjs，P2）：正文非空 + 帧尾带 `[DONE]` 时，裸文本路径给 `terminal:true`、JSON 路径只给 text——同一形态「你好[DONE]」两条路径结论相反，终结只能靠后续裸 `[DONE]` 帧或断流兜底（多等一轮 IO）。现在与裸文本路径同源。
+- **帧层认字符串 error 形状**（relay.mjs，P2）：`{"error":"boom"}` 早先 `envelopeOf` 不下潜、`isError` 全假、`role` 空、`textOf` 空 → `kind:"ignored"`，错误被静默吞掉退化成 502 通用空回答。body 层 `parseUpstreamBody` 明确认这种形状（errors.mjs 的 message 候选第一条），帧层现在补齐同源：`isError` 增加 `typeof body.error === "string"` 分支，message 提到顶层让 `errorFromFrame` 分类正确。
+- **挑战求解失败保留滚动链**（challenge.mjs，P2）：`_ensureSolvedLocked` 早先在 `await _solveLocked` 之前就清空 `_pending`，求解超时/异常（jsdom 求解确实可能挂）会让下一次 acquire 强制重取 `/status` —— 文件头注释写明「每个请求都重取 /status 会让上游每隔一个请求 418 ERR_CHALLENGE」。现在成功才清、失败回填，与 `init()` 的失败路径对齐。
+- **`fetchCapabilitiesWithHeaders` 持锁**（challenge.mjs，P2）：早先裸调 `_ensureVersionLocked`，违反「`_Locked` 方法必须持 mutex」的全类契约，与并发 `acquire()` 竞争会双重 fetch、`_version` 后写覆盖先写。现在整体包进 `this._mutex.run(...)`。
+- **非法 base64 的 `challenge_decode_failed` 分类复活**（challenge.mjs，P2）：`Buffer.from(x,'base64')` 对非法字符不抛错、静默解码出垃圾字节，早先的 catch 是死代码。现在解码后做往返校验，不匹配才算非法。
+- **jsdom 诊断线索不再丢弃**（challenge.mjs，P2）：`jsdomErrors`（realm 内部异常收集）早先收集了却从不使用；现在附进 `challenge_solve_failed` 的 meta（最多 5 条）。同轮补上「iframe 在但文档不完整」中间态的 `envFallbacks` 计数 + warn（早先静默跳过 layout shim，layout 探针算出全 0 → 418 且日志无降级痕迹）。
+- **语义口径固化**（checkin.mjs）：兜底共享键（无凭据 `duckai`、匿名共享哈希）与「429/登录失效当天不落账 → streak 归 1」的「只认实证」口径补注释说明，均为有意设计。
+
 # 1.1.8
 
 **第八轮自检**（172 → 178 个离线单测，契约体检 71 项保持全绿）发现的 6 项修复：

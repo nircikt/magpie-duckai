@@ -31,6 +31,8 @@ export function checkinKey(auth) {
   const accountId = String(auth?.accountId ?? "").trim()
   if (accountId) return accountId
   const access = accessOf(auth)
+  // 兜底共享键（有意）：无凭据账号共用 "duckai"、匿名通道共用 shortHash("anonymous")——
+  // 匿名签到是展示性质，usage.test.mjs 把这条语义钉死。真实账号（有 uid/accountId/JWT）必然各得各键。
   if (!access) return "duckai"
   return jwtIdentity(access) || shortHash(access)
 }
@@ -57,6 +59,8 @@ export async function checkinOf({ auth, status, now = new Date() }) {
   if (!status?.ok) {
     const message = status?.message || "读取上游状态失败"
     if (status?.status === 429) {
+      // 429 / 登录失效当天**故意不落账**（只认实证，陷阱 #96）：连续天数 = 「连续确认日」，
+      // 上游额度耗尽断签一天次日 streak 归 1 是自洽口径，不是 bug——虚报延续才是。
       return { outcome: "failed", message, until: nextUtcMidnight(now).toISOString() }
     }
     // 与 usage 层同一判据：只有「上游明确说需要重新登录」+ 非匿名通道才算登录失效。

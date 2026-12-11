@@ -469,8 +469,12 @@ export class ChallengeManager {
    * @returns {Promise<{ capabilities: any, challengeHeader: string | null } | null>}
    */
   async fetchCapabilitiesWithHeaders() {
-    try {
-      const version = await this._ensureVersionLocked();
+    // 全类纪律：_Locked 方法必须持 mutex 调用（文件头「exactly one in-flight request」契约）。
+    // 早先这里裸调 _ensureVersionLocked，与并发 acquire() 内的同名调用竞争会双重 fetch、
+    // _version 后写覆盖先写（第九轮修复）。
+    return this._mutex.run(async () => {
+      try {
+        const version = await this._ensureVersionLocked();
       const res = await this._fetchWithTimeout(
         `${this.baseUrl}/duckchat/v1/capabilities`,
         {
@@ -496,9 +500,10 @@ export class ChallengeManager {
         capabilities = null;
       }
       return { capabilities, challengeHeader };
-    } catch {
-      return null;
-    }
+      } catch {
+        return null;
+      }
+    });
   }
 
   /**
@@ -643,8 +648,15 @@ export class ChallengeManager {
   /** Solve a base64 challenge JS and return the base64 header value. */
   async _solveLocked(challengeB64) {
     let code;
+    // Buffer.from(x,'base64') 对非法字符**不抛错**、静默解码出垃圾字节 —— 早先的 catch 是死代码，
+    // challenge_decode_failed 分类永不可达。改为往返校验：解码再编码不等于原文才算非法（第九轮）。
     try {
-      code = Buffer.from(challengeB64, 'base64').toString('utf8');
+      const decoded = Buffer.from(String(challengeB64 ?? ''), 'base64');
+      const normalized = String(challengeB64 ?? '').replace(/=+$/, '');
+      if (decoded.toString('base64').replace(/=+$/, '') !== normalized) {
+        throw new Error('round-trip mismatch');
+      }
+      code = decoded.toString('utf8');
     } catch (error) {
       this._stats.solveErrors += 1;
       throw new ChallengeError('challenge is not valid base64', { type: 'challenge_decode_failed', cause: error });
@@ -662,11 +674,14 @@ export class ChallengeManager {
     } catch (error) {
       this._stats.solveErrors += 1;
       this._stats.lastError = String(error && error.message);
+      // jsdomErrors（jsdomError 事件收集的 realm 内部异常）是「为什么挂」的最关键线索，
+      // 早先收集了却从不使用 —— 附进 ChallengeError 的 meta 让 _stats/日志能看见（第九轮）。
       throw error instanceof ChallengeError
         ? error
         : new ChallengeError(`challenge execution failed: ${String(error && error.message)}`, {
             type: 'challenge_solve_failed',
-            cause: error
+            cause: error,
+            jsdomErrors: jsdomErrors.slice(0, 5)
           });
     } finally {
       try {
@@ -772,6 +787,12 @@ export class ChallengeManager {
       if (iframeDoc.head) iframeDoc.head.innerHTML = JSA_CSP_META_HTML;
       if (!iframeDoc.body) iframeDoc.documentElement.appendChild(iframeDoc.createElement('body'));
       installLayoutShims(iframe.contentWindow);
+    } else {
+      // iframe 在、但文档不完整的中间态：不装 layout shim 也不告警，layout 探针会在无 shim 的
+      // realm 里算出全 0 → 上游 418 ERR_CHALLENGE，且日志查不到任何降级痕迹（第九轮补齐：
+      // 与上面「iframe 整个不可用」的 envFallbacks + warn 同语义）。
+      this._stats.envFallbacks = (this._stats.envFallbacks || 0) + 1;
+      this.logger?.warn?.('[duck:challenge] #jsa iframe document incomplete; layout shims skipped (page-state suites will mismatch)');
     }
     return iframe.contentWindow.eval(code);
   }
@@ -828,9 +849,20 @@ export class ChallengeManager {
       source = 'status';
     }
     const pending = this._pending;
+    // 求解失败不能丢滚动链：早先在 await 之前就清空 _pending，_solveLocked 超时/异常
+    // （jsdom 求解确实可能挂）会让下一次 acquire 强制重取 /status —— 文件头注释写明
+    // 「每个请求都重取 /status 会让上游每隔一个请求 418 ERR_CHALLENGE」。init() 的失败
+    // 路径保留 _pending（两处状态机必须一致），这里对齐：成功才清，失败回填（第九轮）。
     this._pending = null;
     this._pendingAt = 0;
-    const value = await this._solveLocked(pending);
+    let value;
+    try {
+      value = await this._solveLocked(pending);
+    } catch (error) {
+      this._pending = pending;
+      this._pendingAt = Date.now();
+      throw error;
+    }
     this._solved = { value, at: Date.now() };
     this._lastSolveSource = source;
     this._stats.lastSolveSource = source;
