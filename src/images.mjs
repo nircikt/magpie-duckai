@@ -1,6 +1,7 @@
 // /images/generations 的请求校验与响应组装。
-import { IMAGE_MODEL_ID } from "./context.mjs"
+import { IMAGE_MODEL_ID, MAX_MESSAGE_CHARS } from "./context.mjs"
 import { ApiError, CODES } from "./errors.mjs"
+import { clipText } from "./history.mjs"
 
 export function readImageRequest(body) {
   const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : ""
@@ -41,8 +42,14 @@ export function readImageRequest(body) {
   return { prompt, model: model.replace(/^duckai\//, ""), size }
 }
 
+// 生图 prompt 与对话同一套输入预算：上游对生图输入同样有 ~20000 字符的单条上限
+// （第十七轮实测：中文 19500→200、20000→400 ERR_INPUT_LIMIT；ASCII 30000→400），
+// 而对话路径 buildHistory→trimParts 会夹到 MAX_MESSAGE_CHARS=19000 后成功。
+// 早先这里原样透传 String(prompt)：客户端把整段会话塞进 prompt（长文生图很常见）就必然
+// 400「上游拒收这段输入：ERR_INPUT_LIMIT」，文案不说上限也不说怎么办。与对话同源夹取：
+// clipText 保头 55% + 尾 45%（尾部常是「扁平图标/极简风」这类关键风格指令，不能只留头）。
 export function imageHistoryOf(prompt) {
-  return [{ role: "user", content: [{ type: "text", text: String(prompt) }] }]
+  return [{ role: "user", content: [{ type: "text", text: clipText(String(prompt), MAX_MESSAGE_CHARS) }] }]
 }
 
 // 从 base64 头解出**真实像素**。上游图像帧不总带 width/height（第七轮：那时 data[].size 直接

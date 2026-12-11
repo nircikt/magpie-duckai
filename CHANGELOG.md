@@ -1,3 +1,17 @@
+# 1.1.17
+
+**第十七轮自检**（229 → 236 个离线单测，契约体检 71 项保持全绿）。这一轮把「输入预算」和「错误归因」两条横切路径拿真实流量逐条对照：生图与对话走的是同一个上游、同一套单条输入上限，但只有对话路径做了夹取；挑战端点的网络失败被默认状态码伪装成了「上游答了 502」。各抓出一个可复现缺陷。
+
+- **P2：生图 `prompt` 没有输入预算，超长必 400 `ERR_INPUT_LIMIT`，而同一上游的对话路径却能夹取后成功**（`src/images.mjs`，实测）：`imageHistoryOf` 早先原样透传 `String(prompt)`，不夹取。上游对生图输入同样有 ~20000 字符的单条上限，客户端把整段会话/长文塞进 `prompt`（长文生图很常见）就必然被拒。
+  - 修前实测（仓库代码直连上游，`/v1/images/generations`）：中文 20000 字符 → `400 ERR_INPUT_LIMIT`、25000 → `400`；ASCII 30000 → `400`、60000 → `400`。边界：中文 18500/19000/19500 → `200`，21000 → `400`。对照同一时刻的对话路径：单条 60000 字符 → `200`（`buildHistory→trimParts` 夹到 19000 后成功）。文案「上游拒收这段输入：ERR_INPUT_LIMIT」既不说上限也不说怎么办。
+  - 修复：`imageHistoryOf` 与对话同源夹取——`clipText(String(prompt), MAX_MESSAGE_CHARS)`（19000，保头 55% + 尾 45% + 显式省略标记）。尾部常是「扁平图标/极简风」这类关键风格指令，只留头会丢风格，故保尾。
+  - 修后实测（同一探针）：中文 30000 → `200`（14203ms，size=1254x1254）、60000 → `200`（9751ms）。新增 4 条离线用例（夹取上界、保头保尾、正常长度不变、源码级「必须走 clipText」契约）。
+- **P2：挑战端点网络失败（代理没开/DNS/连接重置）被默认状态码伪装成「上游答了 502」，curl 真因整段丢失**（`src/upstream.mjs`，实测）：`challenge.mjs` 的 `_fetchWithTimeout` 在网络失败时抛 `ChallengeError{type:'network_error'}`，其 `status` 取默认值 **502**（这次根本没有 HTTP 响应）。`challengeLeaseError` 早先只看 `status>=400` 就交给 `classifyUpstream`，于是被当成「上游答了 502 但正文为空」→ 通用文案「上游暂时不可用（HTTP 502）」，真实原因（`curl: (7) Failed to connect ... Could not connect to server`）整段丢掉。用户看着「上游不可用」去怪 duck.ai，实际是自己 Clash 没开。
+  - 修前实测（把代理指向未监听端口 7999，模拟 Clash 没开）：chat / 生图均 `503 upstream_unavailable`，文案仅「上游暂时不可用（HTTP 502）」，无任何 curl 细节。
+  - 修复：`challengeLeaseError` 在 `status>=400` 分流**之前**先认 `type==='network_error'`——剥掉 `request to <url> failed:` 前缀、保留 curl 真因，文案点明「网络或代理不可用」，`503 + signIn:kept`（网络失败不得标记账号登录失效）。真实 HTTP 502 响应（无 network_error 类型）仍走原通用分类，不被误伤。
+  - 修后实测（同一死代理）：chat / 生图均 `503`，文案「连不上挑战端点（网络或代理不可用）：curl_cffi 传输失败：Failed to perform, curl: (7) Failed to connect to duck.ai:443 over proxy 127.0.0.1 ... Could not connect to server」。新增 2 条离线用例（network_error 保真因 + 真实 502 不被误伤）。
+- **文档**：README 生图条目同步第十六轮的实测结论（`data[].size` 是字节头实测真实像素 1254×1254，而非帧标称 1024×1024），并补记 prompt 输入预算。
+
 # 1.1.16
 
 **第十六轮自检**（221 → 229 个离线单测，契约体检 71 项保持全绿）。这一轮不再读代码找嫌疑，而是拿真实流量当探针：21 组对抗 payload、真 worker 被杀、live 目录逐字段对比、以及「超预算长对话」和「生图包体」两条此前从未逐字节核对过的路径——后者各抓出一个我们的输出与事实不符的缺陷。

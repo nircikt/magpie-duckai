@@ -79,6 +79,21 @@ function challengeLeaseError(error, signal) {
   }
   const status = Number(error?.status) || 0
   const body = typeof error?.body === "string" ? error.body : ""
+  // 传输层失败（代理没开 / DNS / 连接被重置）走 challenge.mjs 的 network_error：这次**根本没有 HTTP
+  // 响应**，`status: 502` 只是 ChallengeError 的默认值。早先它落进下面的 status>=400 分支，被当成
+  // 「上游答了 502 但正文为空」→ 文案退化成通用句「上游暂时不可用（HTTP 502）」，真实原因
+  // （curl: (7) Failed to connect ... Could not connect to server）整段丢掉：用户看着「上游不可用」
+  // 去怪 duck.ai，实际是自己 Clash 没开（第十七轮实测，见 KNOWN_ISSUES #222）。
+  if (localType === "network_error") {
+    const detail = String(error?.message ?? error)
+      .replace(/^request to \S+ failed:\s*/, "")
+      .slice(0, 220)
+    return new ApiError(`连不上挑战端点（网络或代理不可用）：${detail}`, {
+      status: 503,
+      code: CODES.upstreamUnavailable,
+      signIn: "kept",
+    })
+  }
   if (status === 429 || status === 418) return apiErrorFromUpstream(status, body)
   if (status === 401 || status === 403) {
     return new ApiError(
