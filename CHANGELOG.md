@@ -1,3 +1,16 @@
+# 1.1.28
+
+**第二十七轮全面自检**（303 → 306 个离线单测）。审完此前未深审的全部模块：context.mjs 常量、history.mjs 历史/预算/截断、models.mjs 目录与权益门控、auth.mjs 鉴权、checkin.mjs 签到、usage.mjs 额度、state.mjs 并发账本，以及 index.mjs 工具/hooks 面。**未发现新功能 bug**；把本轮实测确认的预算全局不变式钉成回归，防未来漂移。
+
+- **静态复核（均无 bug）**：
+  - history.mjs：mergeAdjacent 不合并（保多条独立 user）、trimParts 整条丢弃最早轮次 + 省略说明计入预算 + 单条超预算保底截断、clipText/trimSurrogateEdge 防孤立代理（Python encode 崩）、buildHistory 无条件预留 system 预算且 system 独立成条（不折叠挖空中段）、toUpstream assistant 转「助手：」前缀 user 并再夹 19000。
+  - models.mjs：paidIdsFor 静态∪live 目录、definitionFor 权益门控、clampEffort/defaultEffort 档位裁剪、catalogueStale 失败退避覆盖「已有过期目录」分支。
+  - auth.mjs：subscriptionMeta 权益过滤、statusOfAuth 过期闸（expired+signIn 走刷新）、normalizeToken 剥 Bearer/折行。
+  - checkin.mjs/usage.mjs/state.mjs：签到键不取 JWT 前 24 字符（防串号）、percentUsedOf 缺报不填 0、claimToday 日志追加 + 合并复核 + 写失败不虚报、replaceWithTmp Windows EPERM 降级、ownRecord 防原型污染。
+- **预算不变式实测 + 回归加固**（`tests/audit-round27.test.mjs` 3 条）：实测 120 轮 user/assistant 交替（assistant 带「助手：」前缀）上游总字符 59966 ≤ 预算 60000（溢出 -34）；大 system 18000 + 多轮总字符 59886（溢出 -114）——会计保守 under budget，正确。新增回归钉死：① 多 assistant 轮 + 大 system 总字符 ≤ 预算；② buildHistory 返回 characters === 真实上游总字符；③ 单条超预算保底保留非空。此前无测试覆盖此全局不变式。
+- **活体验证**：大 prompt（120 轮 ×480 字符 ≈57600）→ 200 正常作答，不撞 ERR_INPUT_LIMIT；`magpie quota refresh duckai` 额度卡片正确（6 个匿名模型，生图模型已排除）。
+- 验证：`tests 306/306`、`check 72/72`。
+
 # 1.1.27
 
 **第二十六轮全面自检**（302 → 303 个离线单测，体检 71 → 72 项）。换未深审面复核：index.mjs 请求全路径、relay.mjs 流转换、transport.py Python 侧、errors.mjs 分类、契约漂移。发现并修复一处并发元数据漂移，其余无 bug。
