@@ -34,8 +34,11 @@ import crypto from 'node:crypto';
 import { JSDOM, VirtualConsole } from 'jsdom';
 
 /** Default desktop Chrome UA — must stay identical between the solver realm and request headers. */
-export const DEFAULT_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36';
+// 单一来源：早先这里硬写 Chrome/156，而 context.UA 是 141、curl_cffi impersonate 是 chrome136
+// —— 三个版本各不相同。生产路径虽然总是显式传 userAgent（upstream.challengeManagerFor），
+// 但任何忘记传的调用方都会用 156 求解挑战、再拿 141 的 UA 发请求 → x-vqd-hash-1 校验必败。
+import { UA as HOST_UA } from './context.mjs';
+export const DEFAULT_USER_AGENT = HOST_UA;
 
 export const DEFAULT_BASE_URL = 'https://duck.ai';
 

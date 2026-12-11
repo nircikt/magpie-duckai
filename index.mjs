@@ -6,6 +6,7 @@ import {
   ANON_LABEL,
   CHAT_BASE,
   CHAT_TIMEOUT_MS,
+  CATALOGUE_TIMEOUT_MS,
   ICON,
   IMAGE_MODEL_ID,
   IMAGE_TURN_MODEL,
@@ -94,7 +95,14 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
           import("./src/upstream.mjs"),
           import("./src/models.mjs"),
         ])
-        const payload = await listCatalogue({ statusBase: chatBase, fetchImpl })
+        const payload = await listCatalogue({
+          statusBase: chatBase,
+          fetchImpl,
+          // ensureCatalogue 只等 6.5s 就放行，但底层请求修前不带任何信号 → 一直挂着：
+          // 既是孤儿请求（白占一条出口），又让 catalogueInFlight 迟迟不清空，
+          // 后续所有刷新都被 `if (catalogueInFlight) return` 跳过。给它自己的截止信号。
+          signal: AbortSignal.timeout(CATALOGUE_TIMEOUT_MS),
+        })
         return models.adoptCatalogue(payload)
       } catch {
         const { markCatalogueFailure } = await import("./src/models.mjs")

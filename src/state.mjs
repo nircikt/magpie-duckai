@@ -268,11 +268,23 @@ export function claimToday(key, { now = new Date() } = {}) {
       }
       streak = current.day === yesterday ? (Number(current.streak) || 0) + 1 : 1
       const record = { day, streak, at: now.toISOString() }
-      if (!save({ ...fresh, [id]: record })) continue
-      // ④ 写后复核：以磁盘读回的内容为准，不以 save() 的返回值为准
+      const expected = { ...fresh, [id]: record }
+      if (!save(expected)) continue
+      // ④ 写后复核：以磁盘读回的内容为准，不 save() 的返回值为准
       //    （Windows rename 在并发读者下会 EPERM，降级路径也可能只写进一半）。
       const back = ownRecord(load(), id)
       if (back && back.day === day && Number(back.streak) === Number(streak)) {
+        // ⑤ 并集补写：自我复核只能证明「我们的键在」，证明不了「别人的键没被我们盖掉」。
+        //    实测（1.1.6）：两个进程各 claim 150 个不同 key，300 个里偶尔只剩 299 ——
+        //    A 在 load() 之后、rename 之前，B 写进了自己的键；A 的快照里没有 B 的键，
+        //    A 覆盖之后 B 的键永久消失，而 A、B 各自的自我复核都已经通过了。
+        //    锁是 best-effort（LOCK_ATTEMPTS 次拿不到就无锁继续，绝不死等），
+        //    所以写完必须再读一次，把「我们快照里有、磁盘上却没有」的键补回去；
+        //    磁盘上更新的值一律保留（{ ...expected, ...after }），并集操作幂等且只增不减，
+        //    两个进程同时补写也会收敛。
+        const after = load()
+        const lost = Object.keys(expected).filter((k) => !Object.hasOwn(after, k))
+        if (lost.length) save({ ...expected, ...after, [id]: record })
         return { claimed: true, persisted: true, streak, record }
       }
       // 复核不通过（并发写者刚覆盖 / 降级写半截）：让别的进程放手再来一轮，避免空转重试。

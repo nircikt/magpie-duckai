@@ -13,8 +13,16 @@ export const STATUS_PATH = "/duckchat/v1/status"
 export const SDK = "@ai-sdk/openai-compatible"
 
 // 与挑战求解器使用的 UA 必须完全一致：挑战里的指纹会把 UA 哈希进去。
+// 还必须与 curl_cffi 的 impersonate 目标同大版本：impersonate ���定 TLS/JA3 + HTTP2 指纹，
+// UA 头决定应用层自述，两者对不上就是最典型的风控特征。本机 curl_cffi 0.17.0 提供
+// chrome136/142/145/146/150/151/152（**没有 141**），早先却写着 UA=Chrome/141 + impersonate=chrome136
+// —— 三方（context.UA / cffi-transport 默认 / challenge.DEFAULT_USER_AGENT=Chrome/156）各不相同。
+// 现在统一成 142，并由 tests/audit-round6.test.mjs 的一条断言把「UA 大版本 == impersonate 大版本」钉死。
 export const UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+
+// curl_cffi 的 impersonate 目标，必须与上面 UA 的大版本一致（见上）。
+export const IMPERSONATE = "chrome142"
 
 export const QUACK_TOKEN_URL =
   "https://quack.duckduckgo.com/api/auth/v2/token?grant_type=refresh_token&client_id=fb417741-decf-4b1d-a614-32898aa8ecca"

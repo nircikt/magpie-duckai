@@ -59,7 +59,7 @@ def main() -> None:
         rid = None
         try:
             rid = req.get("id")
-            impersonate = req.get("impersonate", "chrome136")
+            impersonate = req.get("impersonate", "chrome142")
             proxy = req.get("proxy") or None
             timeout = req.get("timeout", 300)
             method = str(req.get("method") or "POST").upper()
@@ -75,12 +75,21 @@ def main() -> None:
                         pass
                 session = creq.Session(impersonate=impersonate, proxy=proxy, timeout=timeout)
                 sess_key = key
+            # Session 按 (impersonate, proxy) 复用，而同一条代理线路上会跑**不同账号**：
+            # 上一个账号响应里 Set-Cookie 留下的 cookie 会被下一个账号的请求带上（串号）。
+            # 每次请求前清空 cookie jar；TLS/HTTP2 连接与指纹���旧复用，省下的握手一点没多花。
+            try:
+                session.cookies.clear()
+            except Exception:  # noqa: BLE001
+                pass
             resp = session.request(
                 method,
                 url,
                 headers=req.get("headers", {}),
                 data=None if method in ("GET", "HEAD") else req.get("body", ""),
-                timeout=timeout,
+                # (连接超时, 读超时)：早先只传一个标量，curl_cffi 把它同时当连接与读超时，
+                # 于是代理端口不通时要干等满 180 秒才失败；连接段给 15 秒足够（本机代理）。
+                timeout=(min(15, timeout), timeout),
                 stream=True,
             )
             meta = {

@@ -2,15 +2,11 @@
 import { randomUUID } from "node:crypto"
 import { ApiError, CODES, envelopeOf, errorFrame, errorFromFrame, unwrapEnvelope } from "./errors.mjs"
 
-const CONTROL_MARKER =
-  /\[(?:PING|DONE|LIMIT_CONVERSATION(?::[^\]]*)?|CHAT_TITLE(?::[^\]]*)?|FIXED_COST_WINDOW_USAGE(?::[^\]]*)?|SUMMARY_REFRESH_HINT(?::[^\]]*)?)\]/g
-
 const EMPTY_ANSWER = "（Duck.ai 上游这次没有返回文本：可能是出口被风控或额度已用尽，换个代理线路或稍后重试）"
 
-export function stripMarkers(text) {
-  // 只删控制标记，绝不 trim：上游按 token 分片，每帧首尾空格/换行是正文的一部分。
-  return String(text ?? "").replace(CONTROL_MARKER, "")
-}
+// 注：早先这里还有一个 export function stripMarkers(text) + 全局 CONTROL_MARKER 正则，
+// 对整帧无锚剥离所有控制标记。生产路径早已改成「只剥帧尾」（splitTailMarkers / TAIL_MARKERS），
+// 它只剩一条自测在喂自己 → 假绿 + 死代码，已删除。要剥标记一律走 readFrame。
 
 // 控制标记只从帧尾剥：duck.ai 把标记接在内容之后（"你好[PING]"）或整帧就是标记（"[DONE]"）。
 // 早先对整帧无锚剥离 + 任意位置判 [DONE] 终止，会把模型合法讲解协议的正文

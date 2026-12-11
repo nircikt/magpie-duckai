@@ -29,10 +29,21 @@ test("额度窗口确认：第一次 done，第二次 done（不虚报签到）"
 })
 
 test("连续两天累加 streak，断一天归零", async () => {
-  const second = await checkinOf({ auth: { uid: "u1" }, status: OK_STATUS, now: new Date("2026-12-08T01:00:00Z") })
+  // 自成一体：早先这条依赖上一条测试先给 uid:"u1" 写下 12-07 的记录，单独跑本文件/本条时
+  // 前一条没跑 → streak 从 1 起算，assert.equal(second.streak, 2) 必挂（实测单跑 actual: 1,
+  // expected: 2）。node --test 的执行顺序不是契约，测试之间不许共享状态。
+  const auth = { uid: "u-streak" }
+  const first = await checkinOf({ auth, status: OK_STATUS, now: new Date("2026-12-07T04:00:00Z") })
+  assert.equal(first.streak, 1)
+  const second = await checkinOf({ auth, status: OK_STATUS, now: new Date("2026-12-08T01:00:00Z") })
   assert.equal(second.streak, 2)
-  const broken = await checkinOf({ auth: { uid: "u2" }, status: OK_STATUS, now: new Date("2026-12-07T01:00:00Z") })
-  assert.equal(broken.streak, 1)
+  const third = await checkinOf({ auth, status: OK_STATUS, now: new Date("2026-12-09T01:00:00Z") })
+  assert.equal(third.streak, 3, "连续第三天应继续累加")
+  const broken = await checkinOf({ auth, status: OK_STATUS, now: new Date("2026-12-20T01:00:00Z") })
+  assert.equal(broken.streak, 1, "断档后 streak 应归零重算")
+  // 另一个账号的记录互不影响
+  const other = await checkinOf({ auth: { uid: "u2" }, status: OK_STATUS, now: new Date("2026-12-07T01:00:00Z") })
+  assert.equal(other.streak, 1)
 })
 
 test("上游 429 时签到失败并给出重试时间", async () => {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { collectFrames, collectImages, frames, readFrame, readImageFrame, stripMarkers, streamToOpenAI, withIdleWatchdog } from "../src/relay.mjs"
+import { collectFrames, collectImages, frames, readFrame, readImageFrame, streamToOpenAI, withIdleWatchdog } from "../src/relay.mjs"
 
 async function* source(chunks) {
   for (const chunk of chunks) yield chunk
@@ -17,7 +17,8 @@ test("解析 data 行与裸帧行", async () => {
 })
 
 test("控制标记被剥掉", () => {
-  assert.equal(stripMarkers("你好[PING][DONE]"), "你好")
+  // 走生产路径：stripMarkers 是死代码（无锚全剥），已删；剥标记一律由 readFrame/splitTailMarkers 负责。
+  assert.equal(readFrame("你好[PING][DONE]").text, "你好")
 })
 
 test("文本帧累积成完整回答（含 reasoning）", async () => {
@@ -234,8 +235,13 @@ test("collectFrames：只有 reasoning 无正文不算空回答（与非流式 5
 })
 
 test("空闲看门狗：消费方背压停顿不误判 504", async () => {
+  // 源里必须有真实 await：早先这个夹具两帧都是同步 yield，next() 在微任务里就落定、
+  // 永远赢过 setTimeout(0)，于是「基准被夹成 now-idleMs、delay 恒 0」的真 bug 测不出来
+  // （同一份代码：同步源全绿，源每帧 await 8ms 就收完第 1 帧抛 504）。这条现在是真回归锁。
   async function* twoFrames() {
+    await new Promise((resolve) => setTimeout(resolve, 8))
     yield 'data: {"role":"assistant","message":"a"}\n\n'
+    await new Promise((resolve) => setTimeout(resolve, 8))
     yield 'data: {"role":"assistant","message":"b"}\n\n'
   }
   const out = []

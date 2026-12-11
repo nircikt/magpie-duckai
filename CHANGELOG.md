@@ -1,3 +1,48 @@
+# 1.1.6
+
+第六轮自检的批次 C 第一部分：**指纹统一**、**传输层账号串号**、**目录刷新孤儿请求**，再加 4 处假绿测试整备。回归 **162 → 164**，`npm run check` 5/5。
+
+## 指纹三方统一（风控特征）
+
+修前同一个插件自述了三个不同的 Chrome 版本：
+
+| 位置 | 修前 | 作用 |
+|---|---|---|
+| `src/context.mjs` `UA` | Chrome/**141** | 请求头里的 `user-agent`，也是挑战求解的输入（`x-vqd-hash-1` 把 UA 哈希进去） |
+| `src/cffi-transport.mjs` 默认 `impersonate` | **chrome136** | curl_cffi 的 TLS/JA3 + HTTP2 指纹 |
+| `src/challenge.mjs` `DEFAULT_USER_AGENT` | Chrome/**156** | 求解器兜底 UA（生产路径总是显式传，但忘传就会用 156 求解、拿 141 发请求 → 挑战必败） |
+| `bin/transport.py` 默认 | **chrome136** | node 侧没传 `impersonate` 时的兜底 |
+
+UA 是应用层自述、`impersonate` 是传输层指纹，两者大版本对不上是最容易被风控抓的特征；而本机 curl_cffi 0.17.0 根本**没有 chrome141**（实测支持列表：136/142/145/146/150/151/152）。
+
+修后统一到 **142**：`context.UA` → Chrome/142.0.0.0，新增单一来源 `context.IMPERSONATE = "chrome142"`（`cffi-transport` 的两处默认值改成引用它），`bin/transport.py` 默认同步成 `chrome142`，`challenge.DEFAULT_USER_AGENT` 改成 `import { UA } from "./context.mjs"` 复用同一个常量。
+
+- 真上游验证（工作树直连，走 `http://127.0.0.1:7897`）：`GET https://duck.ai/` → **200 · 27305 字节 · 1968ms · 被拦=false**，`<title>Duck.ai by DuckDuckGo. Private AI chat. Free.</title>`；求解器兜底 UA 与 `context.UA` 同源 ✓。
+- 新增 2 条回归把这条约束钉死：`UA 大版本 == impersonate 大版本` 且该版本必须在 curl_cffi 支持列表内；`bin/transport.py` 的默认值 / cookie 清理 / 超时元组不许与 node 侧漂移。
+
+## bin/transport.py：同线路多账号不再串号
+
+`Session` 按 `(impersonate, proxy)` 复用，而同一条代理线路上会跑**不同账号**（Authorization 头不同、cookie jar 相同）：上一个账号响应里的 `Set-Cookie` 会被下一个账号的请求原样带上。修后每次请求前 `session.cookies.clear()`——TLS/HTTP2 连接与指纹照旧复用，省下的握手一点没多花。
+
+顺带把 `timeout=timeout` 改成 `timeout=(min(15, timeout), timeout)`：修前只给标量，curl_cffi 把它同时当连接与读超时，代理端口不通时要**干等满 180 秒**才失败；现在连接段 15 秒、读段仍按调用方给的窗口（流式需要长读超时）。
+
+## index.mjs：目录刷新的孤儿请求
+
+`ensureCatalogue` 只等 6.5 秒就放行，但 `listCatalogue` 修前不带任何 `signal` → 底层请求一直挂着：既是白占出口的孤儿请求，又让 `catalogueInFlight` 迟迟不清空，后续所有刷新都被 `if (catalogueInFlight) return` 跳过（目录一次卡住就长期不更新）。现在传 `AbortSignal.timeout(CATALOGUE_TIMEOUT_MS)`（6 秒），超时走既有的 `markCatalogueFailure()` + 30 秒退避。
+
+## state.mjs：并发丢键（300 → 299）
+
+`claimToday` 的自我复核只能证明「我们的键在磁盘上」，证明不了「别人的键没被我们盖掉」。实测两个进程各 claim 150 个不同 key 时偶发只剩 **299**（`AssertionError [ERR_ASSERTION]: 期望 300 个 key 全部落盘，实际 299`）：A 在 `load()` 之后、`rename` 之前，B 写进了自己的键；A 的快照里没有 B 的键，A 覆盖之后 B 的键永久消失，而 A、B 各自的写后复核都已经通过了。锁是 best-effort（`LOCK_ATTEMPTS` 次拿不到就无锁继续，绝不死等），所以不能指望它兜住。
+
+修后在写后复核通过的位置加**并集补写**：再 `load()` 一次，把「快照里有、磁盘上却没有」的键补回去（`save({ ...expected, ...after, [id]: record })`，磁盘上更新的值一律保留）。并集操作幂等且只增不减，两个进程同时补写也会收敛。`tests/state.test.mjs` 连跑 **15/15 全绿**（修前同一轮全量测试里就出现过 299/300）。
+
+## 测试整备（4 处假绿）
+
+- `tests/usage.test.mjs`「连续两天累加 streak」：修前依赖上一条测试先给 `uid:"u1"` 写下 12-07 的记录，**单独跑必挂**（实测单跑 `actual: 1, expected: 2`）。改成自带首日种子 + 连三天累加 + 断档归零 + 跨账号隔离。`node --test tests/usage.test.mjs` 单跑 19/19。
+- `tests/history.test.mjs`「超预算时丢最早的轮次」：修前只有 `assert.ok(history.length >= 1)`——恒真，哪怕一条轮次都没丢、60000+ 字符整份塞进去也照样绿。改成断言真的丢了最早轮次（`第0轮` 不在、`第29轮` 在、条数 < 输入条数、字符贴着预算）。
+- `tests/relay.test.mjs`「消费方背压停顿不误判 504」：修前夹具两帧都是同步 `yield`，`next()` 在微任务里就落定、永远赢过 `setTimeout(0)`，于是「基准被夹成 `now-idleMs`、`delay` 恒 0」的真 bug 测不出来（同一份代码：同步源全绿，源每帧 `await 8ms` 就收完第 1 帧抛 504）。夹具加了真实 `await`，这条现在是真回归锁。
+- 删掉死代码 `stripMarkers` 与它专用的全局 `CONTROL_MARKER`（生产路径早已改成「只剥帧尾」的 `splitTailMarkers`，它只剩一条自测在喂自己），对应断言改走生产路径 `readFrame("你好[PING][DONE]").text === "你好"`。
+
 # 1.1.5
 
 第六轮全面自检修复（**162 单测全绿** + `npm run check` 5/5）。本轮聚焦三类：**控制帧误判导致的回答丢失**、**错误帧分类丢失导致的 200 假成功**、**取消/超时/截断的错误归类**。全部离线可复现，新增 `tests/audit-round6.test.mjs` 10 条回归。

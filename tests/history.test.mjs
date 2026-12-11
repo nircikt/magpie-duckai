@@ -152,8 +152,15 @@ test("超预算时丢最早的轮次，但 system 必须保留", () => {
     ...Array.from({ length: 30 }, (_, i) => ({ role: "user", content: `第${i}轮 ` + "x".repeat(2000) })),
   ]
   const { history } = buildHistory(messages, { budget: 6000 })
-  assert.ok(JSON.stringify(history).includes("SYSTEM-KEEP"))
-  assert.ok(history.length >= 1)
+  const dump = JSON.stringify(history)
+  assert.ok(dump.includes("SYSTEM-KEEP"), "system 必须保留")
+  // 修前这里只有 assert.ok(history.length >= 1) —— 恒真，等于没测：哪怕一条轮次都没丢、
+  // 60000+ 字符整份塞进去也照样绿。下面三条才是这条用例真正要钉的行为。
+  assert.ok(history.length < messages.length, `应丢掉最早的轮次，实际 ${history.length} 条几乎全留`)
+  assert.ok(dump.includes("第29轮"), "最新一轮必须在")
+  assert.ok(!dump.includes("第0轮"), "最早一轮应被丢掉")
+  const chars = history.reduce((sum, m) => sum + m.content.reduce((s, p) => s + (p.text?.length ?? 0), 0), 0)
+  assert.ok(chars <= 6000 + 128, `计入每帧开销后应贴着预算，实际 ${chars}`)
 })
 
 test("超预算时丢最早的轮次", () => {

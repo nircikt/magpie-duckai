@@ -7,6 +7,9 @@ import { spawn } from "node:child_process"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { ApiError, CODES } from "./errors.mjs"
+// impersonate 默认值必须与 context.UA 的大版本对齐（UA 是应用层自述，impersonate 决定 TLS/JA3
+// + HTTP2 指纹，两者不同版本是风控最容易抓的特征）。单一来源，别在这里写死字符串。
+import { IMPERSONATE } from "./context.mjs"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SCRIPT = path.join(HERE, "..", "bin", "transport.py")
@@ -312,7 +315,7 @@ class Worker {
 
   async runTask(task) {
     const { params, resolve, reject } = task
-    const { url, method = "POST", headers, body, timeoutMs = 180_000, impersonate = "chrome136", proxy, signal } = params
+    const { url, method = "POST", headers, body, timeoutMs = 180_000, impersonate = IMPERSONATE, proxy, signal } = params
     let onAbort
     let totalTimer
     let idleTimer
@@ -568,7 +571,7 @@ class Worker {
 
 const workers = new Map() // proxyKey -> Worker
 
-export async function cffiFetch({ url, method = "POST", headers, body, timeoutMs = 180_000, impersonate = "chrome136", proxy, signal } = {}) {
+export async function cffiFetch({ url, method = "POST", headers, body, timeoutMs = 180_000, impersonate = IMPERSONATE, proxy, signal } = {}) {
   const argv = await resolvePython()
   if (!argv) {
     throw new Error(

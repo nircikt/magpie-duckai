@@ -72,7 +72,7 @@ Duck.ai 的免费/订阅额度在 **UTC 0 点**重置。插件的「签到」= �
 ## 自检
 
 ```bash
-npm test            # 162 个离线单测（含传输层假进程并发回归）
+npm test            # 164 个离线单测（含传输层假进程并发回归）
 npm run check       # 体检：jsdom / python / curl_cffi / 配置完整性
 ```
 

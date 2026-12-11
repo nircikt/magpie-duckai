@@ -1,6 +1,7 @@
 // 第六轮全面自检的回归测试：relay 看门狗 / 帧分类 / 取消分类 / usage 尾帧 / errors 统一出口。
 // 全部离线（不打上游），用最小 idleMs 让看门狗测得动。
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
 
 import {
@@ -247,4 +248,37 @@ test("/images/generations 校验 model：未知模型 404，不再对任意 mode
   // 省略 model 仍然放行（走到上游之前就只剩校验通过这一条路）
   const bare = await post({ prompt: "" })
   assert.equal(bare.status, 400, "空 prompt 应在校验阶段就 400")
+})
+
+// ---- 批次 C：指纹三方一致（UA / curl_cffi impersonate / 挑战求解器兜底 UA）----
+test("指纹一致：UA 大版本 == curl_cffi impersonate 大版本，且求解器兜底 UA 同源", async () => {
+  const { UA, IMPERSONATE } = await import("../src/context.mjs")
+  const { DEFAULT_USER_AGENT } = await import("../src/challenge.mjs")
+  const uaMajor = Number(/Chrome\/(\d+)\./.exec(UA)[1])
+  assert.match(IMPERSONATE, /^chrome\d+$/)
+  // 修前：context.UA=Chrome/141、cffi-transport 默认 impersonate="chrome136"、
+  // challenge.DEFAULT_USER_AGENT=Chrome/156 —— 三方各不相同。UA 是应用层自述，
+  // impersonate 决定 TLS/JA3 + HTTP2 指纹，版本对不上就是风控最容易抓的特征；
+  // 求解器兜底 UA 若漂移，忘记传 userAgent 的调用方会拿 A 版 UA 求解、B 版 UA 发请求 → 挑战必败。
+  assert.equal(Number(IMPERSONATE.replace("chrome", "")), uaMajor, "impersonate 与 UA 大版本必须一致")
+  assert.equal(DEFAULT_USER_AGENT, UA, "挑战求解器兜底 UA 必须与请求头同源")
+  // 本机 curl_cffi 0.17.0 只提供 136/142/145/146/150/151/152（没有 141）
+  assert.ok(
+    [136, 142, 145, 146, 150, 151, 152].includes(uaMajor),
+    `chrome${uaMajor} 不在本机 curl_cffi 0.17.0 的 impersonate 支持列表里`,
+  )
+})
+
+test("bin/transport.py 的 impersonate 默认值与 IMPERSONATE 同源", async () => {
+  const { IMPERSONATE } = await import("../src/context.mjs")
+  const src = readFileSync(new URL("../bin/transport.py", import.meta.url), "utf8")
+  assert.ok(
+    src.includes(`req.get("impersonate", "${IMPERSONATE}")`),
+    "python 侧默认指纹与 context.IMPERSONATE 漂移了（node 侧改了、python 侧没改）",
+  )
+  // cookie jar 每次请求前清空：同一 (impersonate, proxy) 线路上会跑不同账号，
+  // 不清就会把上一个账号的 Set-Cookie 带给下一个账号（串号）。
+  assert.ok(src.includes("session.cookies.clear()"), "缺少每请求前的 cookie jar 清理")
+  // 连接超时与读超时必须分开给：只给标量时代理端口不通要干等满 180 秒。
+  assert.match(src, /timeout=\(min\(15, timeout\), timeout\)/, "缺少 (连接超时, 读超时) 元组")
 })

@@ -4,3 +4,7 @@ dist/
 .tmp/
 probe-*.mjs
 probe-*.txt
+__pycache__/
+*.pyc
+*.pyo
+*.tmp
