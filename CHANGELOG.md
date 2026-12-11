@@ -1,3 +1,22 @@
+# 1.1.10
+
+**第十轮自检**（188 → 195 个离线单测，契约体检 71 项保持全绿）。本轮逐行审完剩余未深审的 `src/upstream.mjs`、`src/auth.mjs`、`src/errors.mjs`、`src/images.mjs`、`bin/transport.py`，共 15 项修复：
+
+- **目录刷新 catch 的 ReferenceError**（index.mjs，P1，修前探针实证）：上一轮把 `const generation = models.catalogueGenerationNow()` 放进 try 块，catch 却引用它——任何目录拉取失败（网络失败/6s 超时/5xx/非 JSON）都变成 `ReferenceError: generation is not defined`：`markCatalogueFailure` 永不执行（失败退避失效 → 每次 models() 都重打 /models）、`refresh-models` 卡片动作抛错、`ensureCatalogue` 整体 reject。修前探针（临时 worktree 跑未修复代码）：`models() 抛错 → ReferenceError - generation is not defined`；修后回退静态表 + FELL_BACK 标记。
+- **目录/状态/续期三通道绕过代理出口**（upstream.mjs，P1）：早先只有挑战 GET 被 `challengeFetchFor` 包装，`listCatalogue`/`readStatus`/`refreshSubscriptionToken` 裸用宿主 fetchImpl——代理环境下 chat/挑战走代理、这三条走直连：目录 403 恒走静态表、额度卡片永远「读取失败」、最严重是订阅续期失败把仍有权益的账号标 expired 摘号，且 refresh cookie 从另一 IP 发出本身是风控特征。新增 `plainFetchFor`：设置了代理出口时三条通道走 `cffiFetch` 同一出口，无代理环境保持原 fetchImpl（零行为变化）。
+- **`takeChatGap` 三处内联 499**（upstream.mjs，P1）：CHAT_TIMEOUT_MS 预算在排队/间隔等待窗内到期时被记成「用户取消」（499），与已修的 499≠504 规则矛盾——改用 `cancelError(signal)`（TimeoutError → 504）。
+- **续期 429/5xx 压成 502**（upstream.mjs，P1）：429 丢限流语义（无 retryHint → 网关指数重试 30–50s 挂死）、5xx 应 503、上游原因不读——改为读 body 走 `classifyUpstream` 同源分类。
+- **本地求解失败伪装「上游不可用」**（upstream.mjs，P2）：ChallengeError 的 `challenge_solve_failed/decode_failed/result_invalid/version_*/timeout` 落进 503+upstream 兜底 → 网关无限重试、每次重跑注定失败的 jsdom 求解——现在按 type 分流 fail-fast 500+challengeFailed。
+- **降级重试梯两处错位**（upstream.mjs，P2）：独立 400 ERR_BAD_REQUEST（没先吃 418）永不触发降级（门槛 `attempt === 1` → `attempt < 2`）；生图请求降级成 `image:false` → 必然「无图 502」白烧一次挑战（降级保留 image 标志）。
+- **`asApiError` 把用户取消记成 504**（errors.mjs，P2）：裸 AbortError → 499 invalidRequest、TimeoutError → 504，与 transport 层同一规则对齐。
+- **403 鉴权判据漏 code**（errors.mjs，P2）：`{error:{code:"auth_expired"}}`（无 type 字段）落进 503+kept → 登录失效不被标记；判据并入 `body.code`。
+- **SSE 中途错误帧两处缺陷**（bin/transport.py，P1）：① 注入帧缺前导 `\n`——最后写出的 chunk 停在行中间时错误帧拼进残行被 SSE 解析丢弃 → 客户端拿到截断却标记完整的 200；② 读超时恒报 502——按异常类型给 504/ERR_UPSTREAM_TIMEOUT，与 meta.error 路径分类对齐。
+- **meta.headers 报告压缩表示**（bin/transport.py，P2）：curl_cffi 已自动解压正文，剔除 `content-encoding`/`content-length` 防止按头处理字节的调用方拿到坏数据。
+- **body 类型协议不对称**（bin/transport.py，P2）：对象/数组经 JSON 往返还原后 curl_cffi 会表单编码 dict、list 异常——python 侧统一回 JSON 文本。
+- **限流常态丢 TLS 复用**（bin/transport.py，P2）：早先任何异常无条件 `session.close()`——现在仅流阶段（meta 已发出）或连接类错误才丢弃会话，429/DNS 类失败保留连接池。
+- **spawn 失败报错退化**（cffi-transport.mjs，P2）：解释器被卸载的 ENOENT 只置 dead 不落 channel → 任务收到 TypeError、探测缓存永不清——现在 `channel.abort(error)` 走正规路径。
+- **BMP CORE 头垃圾尺寸**（images.mjs，P2）：12 字节 BITMAPCOREHEADER 的宽高是 2 字节 LE，早先按 4 字节读出 `width|planes<<16` 垃圾值——按 DIB 头长度分型。
+
 # 1.1.9
 
 **第九轮自检**（178 → 188 个离线单测，契约体检 71 项保持全绿）发现的 11 项修复。本轮首次逐行审完 `src/relay.mjs`、`src/challenge.mjs`、`src/state.mjs`、`src/checkin.mjs`、`src/cffi-transport.mjs` 全文（前几轮只抽查过）：

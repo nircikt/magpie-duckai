@@ -28,6 +28,18 @@ def fail(rid, message: str) -> None:
     write((json.dumps({"id": rid, "error": message[:600]}, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
+def _body_text(value) -> str:
+    # Node 侧契约是字符串；防御 JSON 往返把对象/数组原样带过来的情况（第十轮）。
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        return str(value)
+
+
 def main() -> None:
     _force_utf8()
     try:
@@ -86,7 +98,9 @@ def main() -> None:
                 method,
                 url,
                 headers=req.get("headers", {}),
-                data=None if method in ("GET", "HEAD") else req.get("body", ""),
+                # body 协议只收字符串：对象/数组经 JSON 往返还原成 dict/list 后，
+                # curl_cffi 会把 dict 表单编码（语义改变）、list 直接异常 —— 统一回 JSON 文本（第十轮）。
+                data=None if method in ("GET", "HEAD") else _body_text(req.get("body", "")),
                 # (连接超时, 读超时)：早先只传一个标量，curl_cffi 把它同时当连接与读超时，
                 # 于是代理端口不通时要干等满 180 秒才失败；连接段给 15 秒足够（本机代理）。
                 timeout=(min(15, timeout), timeout),
@@ -96,7 +110,12 @@ def main() -> None:
                 "id": rid,
                 "status": resp.status_code,
                 "contentType": resp.headers.get("content-type", ""),
-                "headers": dict(resp.headers),
+                # curl_cffi 已自动解压正文：剔除 content-encoding / content-length，
+                # 否则头说 gzip、字节是明文（或 length 与实际字节数不符）——按头处理字节的调用方会拿到坏数据（第十轮）。
+                "headers": {
+                    k: v for k, v in resp.headers.items()
+                    if k.lower() not in ("content-encoding", "content-length")
+                },
             }
             write((json.dumps(meta, ensure_ascii=False) + "\n").encode("utf-8"))
             meta_sent = True
@@ -112,29 +131,41 @@ def main() -> None:
             if meta_sent:
                 # 元数据和部分正文已经写出：必须补 SSE 错误帧 + END，否则 JS 侧把错误 JSON 当正文，
                 # 且一直挂到 raw-idle 60s 才关流。
+                # ① 前导 "\n"：最后写出的 chunk 可能停在一行中间（"data: {..." 无换行），
+                #    不先终结残行，注入帧会拼进残行 → SSE 解析失败整帧丢弃 → 客户端拿到
+                #    截断却标记完整的 200，错误彻底丢失（第十轮）。
+                # ② 读超时给 504：早先恒 502 —— meta.error 路径有 timedOut 分类，帧路径没有，
+                #    读超时被网关当「不可重试的上游错误」而非 504 upstream（第十轮对齐）。
+                text = str(exc)
+                timed_out = bool(getattr(exc, "timeout", False)) or "timed out" in text.lower() or "timeout" in text.lower()
                 payload = {
                     "action": "error",
-                    "status": 502,
-                    "type": "ERR_UPSTREAM",
-                    "message": str(exc)[:600],
+                    "status": 504 if timed_out else 502,
+                    "type": "ERR_UPSTREAM_TIMEOUT" if timed_out else "ERR_UPSTREAM",
+                    "message": text[:600],
                 }
-                write(b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                write(b"\ndata: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
                 write(f"\n__END_{rid}__\n".encode("utf-8"))
             else:
                 fail(rid, str(exc))
-            # 连接可能已损坏：丢弃 session，下个请求重建。
-            try:
-                if resp is not None:
-                    resp.close()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                if session is not None:
-                    session.close()
-            except Exception:  # noqa: BLE001
-                pass
-            session = None
-            sess_key = None
+            # 连接可能已损坏：仅在流阶段（meta 已发出 = 正文读到一半断掉）或连接类错误时丢弃 session。
+            # 429 等握手前的干净失败（HTTP 状态本身不触发异常）与 DNS 类错误可以保留会话 ——
+            # 早先无条件 close()，限流常态下每次都重新 TLS 握手（600–1000ms），白白丢掉复用（第十轮）。
+            text = str(exc).lower()
+            connectionish = meta_sent or any(word in text for word in ("reset", "proxy", "ssl", "handshake", "closed"))
+            if connectionish:
+                try:
+                    if resp is not None:
+                        resp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    if session is not None:
+                        session.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                session = None
+                sess_key = None
 
 
 if __name__ == "__main__":

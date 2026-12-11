@@ -31,8 +31,13 @@ export class ApiError extends Error {
 export function asApiError(error, fallback = "插件内部错误") {
   if (error instanceof ApiError) return error
   const message = error?.message ?? String(error ?? fallback)
-  if (error?.name === "AbortError" || error?.name === "TimeoutError") {
+  if (error?.name === "TimeoutError") {
     return new ApiError(`等待上游超时：${message}`, { status: 504, code: CODES.upstreamTimeout })
+  }
+  if (error?.name === "AbortError") {
+    // 与 transport 层同一规则（499 ≠ 504）：裸 AbortError 是调用方主动取消，
+    // 早先一律归 504「等待上游超时」→ 网关可能重试一个客户端已放弃的请求（第十轮）。
+    return new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
   }
   const status = Number(error?.status) || 0
   if (status >= 400) {
@@ -334,8 +339,10 @@ export function classifyUpstream(status, text, { model = "" } = {}) {
   }
   if (status === 403) {
     // 403 多为出口 WAF/地区限制（HTML 页、无业务 type），不是登录失效；只有明确鉴权类 JSON 才标 expired，
-    // 否则 kept + 503，避免一次 WAF 抖动打死账号（A5/A6）。
-    const authish = /AUTH|TOKEN|SIGN|UNAUTHOR/i.test(type)
+    // 否则 kept + 503，避免一次 WAF 抖动打死账号（A5/A6）。鉴权判据不止 type：parseUpstreamBody 已解析
+    // 出 error.code（早先只看 type，{error:{code:"auth_expired"}} 无 type 的形状会漏 → 503+kept，
+    // 登录失效不被标记、账号不进刷新流程）（第十轮）。
+    const authish = /AUTH|TOKEN|SIGN|UNAUTHOR/i.test(`${type} ${body.code ?? ""}`)
     if (authish) {
       return {
         status: 403,

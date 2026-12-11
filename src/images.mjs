@@ -54,8 +54,16 @@ export function imageSizeOf(base64) {
     if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
       return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8), format: "gif" }
     }
-    // BMP："BM"，w4/h4 在 18/22（LE，高度可为负表示自下而上）
+    // BMP："BM"，宽高位置取决于 DIB 头长度（偏移 14）：BITMAPCOREHEADER(12) 是 2 字节 LE @18/@20，
+    // BITMAPINFOHEADER(40)+ 才是 4 字节 LE @18/@22。早先不分头型一律读 4 字节，CORE 头会解出
+    // width|planes<<16 这样的垃圾值而不是 null（第十轮）。
     if (buf[0] === 0x42 && buf[1] === 0x4d) {
+      const dibSize = buf.readUInt32LE(14)
+      if (dibSize === 12) {
+        if (buf.length < 26) return null
+        return { width: buf.readUInt16LE(18), height: Math.abs(buf.readInt16LE(20)), format: "bmp" }
+      }
+      if (buf.length < 26) return null
       return { width: buf.readInt32LE(18), height: Math.abs(buf.readInt32LE(22)), format: "bmp" }
     }
     // WebP："RIFF" + 4B 长度 + "WEBP" + fourcc

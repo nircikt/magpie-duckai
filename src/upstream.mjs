@@ -65,6 +65,17 @@ export function cancelError(signal) {
 // 418 裸传（宿主不认识的状态码）；网络失败给 502 而不是 503+kept。
 function challengeLeaseError(error, signal) {
   if (signal?.aborted) return cancelError(signal)
+  // 本地求解类失败（jsdom 挂 / 非法 base64 / 结果缺失 / 版本解析失败）不是「上游不可用、重试就好」：
+  // 早先 ChallengeError 的默认 status 502 落到下面的兜底 → 503+upstream，网关无限重试、
+  // 每次重试再跑一遍注定失败的求解，运维看到的还是「上游不可用」（第十轮按 type 分流 fail-fast）。
+  const localType = String(error?.type ?? "")
+  if (/^challenge_(solve_failed|decode_failed|result_invalid|version_)/.test(localType) || localType === "timeout") {
+    return new ApiError(`挑战求解失败（${localType}）：${String(error?.message ?? "").slice(0, 160)}。这是插件侧环境问题，不是上游不可用；重试通常无效，请检查 python/jsdom 环境或更新插件。`, {
+      status: 500,
+      code: CODES.challengeFailed,
+      signIn: "kept",
+    })
+  }
   const status = Number(error?.status) || 0
   const body = typeof error?.body === "string" ? error.body : ""
   if (status === 429 || status === 418) return apiErrorFromUpstream(status, body)
@@ -110,6 +121,28 @@ export async function challengeFetchFor(fetchImpl) {
       headers: init.headers,
       body: init.body,
       timeoutMs: STATUS_TIMEOUT_MS,
+      proxy: exit,
+      signal: init.signal,
+    })
+  }
+}
+
+// 目录/状态/续期三条通道的出口一致性（第十轮）：早先只有挑战 GET 被 challengeFetchFor 包装，
+// listCatalogue / readStatus / refreshSubscriptionToken 裸用宿主 fetchImpl —— 设置了代理的环境里
+// chat/挑战走代理出口，这三条走直连：模型目录 403/超时 → 恒走静态表；额度卡片永远「读取失败」；
+// 最严重是订阅续期失败 → 401 分支把仍有权益的账号标 expired 摘号，且 refresh cookie 从另一个
+// IP 发出本身就是风控特征。无代理环境保持原 fetchImpl（零行为变化）。
+function plainFetchFor(fetchImpl, timeoutMs) {
+  const exit = effectiveProxy()
+  if (!exit) return fetchImpl
+  return async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : String(input?.url ?? "")
+    return cffiFetch({
+      url,
+      method: String(init.method ?? "GET").toUpperCase(),
+      headers: init.headers,
+      body: init.body,
+      timeoutMs,
       proxy: exit,
       signal: init.signal,
     })
@@ -210,7 +243,7 @@ async function sendChat({ chatBase, headers, body, timeoutMs, signal }) {
 // 串行化“取请求间隔”这一段：并发 openChatStream 不能同时看到同一个 lastChatAt 而一起冲出去。
 async function takeChatGap(signal) {
   const run = gapChain.then(async () => {
-    if (signal?.aborted) throw new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
+    if (signal?.aborted) throw cancelError(signal)
     const gap = MINIMUM_GAP_MS - (Date.now() - lastChatAt)
     if (gap > 0) {
       await new Promise((resolve, reject) => {
@@ -220,7 +253,10 @@ async function takeChatGap(signal) {
         }, gap)
         const onAbort = () => {
           clearTimeout(timer)
-          reject(new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest }))
+          // 与 cancelErrorOf/cffi-transport 同一规则：TimeoutError → 504，用户取消 → 499。
+          // 早先三处内联 499 不看 reason —— CHAT_TIMEOUT_MS 预算在排队/等待窗内到期时，
+          // 插件自己的预算超时被记成用户取消（BUG #165 的 499 误分类在同文件的漏网处，第十轮）。
+          reject(cancelError(signal))
         }
         if (signal) {
           if (signal.aborted) onAbort()
@@ -228,7 +264,7 @@ async function takeChatGap(signal) {
         }
       })
     }
-    if (signal?.aborted) throw new ApiError("请求已被取消", { status: 499, code: CODES.invalidRequest })
+    if (signal?.aborted) throw cancelError(signal)
     lastChatAt = Date.now()
   })
   gapChain = run.catch(() => {})
@@ -265,8 +301,10 @@ export async function openChatStream({
       throw challengeLeaseError(error, signal)
     }
     // 第 3 次尝试是降级形态：去掉 reasoningEffort 与联网开关，只发最朴素的对话体。
+    // 生图请求的降级必须保留 image 标志：早先降级成 image:false → 上游只能产文本 →
+    // collectImages 必空 → 必然 502「没有给出图像」，白烧一次挑战与间隔（第十轮）。
     const attemptBody =
-      attempt < 2 ? body : buildChatBody({ history, model, reasoningEffort: "", webSearch: false, image: false })
+      attempt < 2 ? body : buildChatBody({ history, model, reasoningEffort: "", webSearch: false, image })
     let response
     try {
       response = await sendChat({
@@ -303,7 +341,9 @@ export async function openChatStream({
 
     const upstreamType = parseUpstreamBody(text).type
     const retryChallenge = response.status === 418 && upstreamType === "ERR_CHALLENGE" && attempt === 0
-    const retryBadRequest = response.status === 400 && upstreamType === "ERR_BAD_REQUEST" && attempt === 1
+    // 早先门槛 attempt === 1：独立 400（没先吃 418）永远立即抛出，降级体不可达；
+    // 放宽为 attempt < 2 —— 400@0 也进重试（attempt 1 同形再试一次，attempt 2 走降级形态）。
+    const retryBadRequest = response.status === 400 && upstreamType === "ERR_BAD_REQUEST" && attempt < 2
     if (retryChallenge) {
       await manager.invalidate("chat:418").catch(() => {})
       lastFailure = mapped
@@ -330,6 +370,9 @@ export async function openChatStream({
   })
 }
 
+// 离线回归测试注入用（takeChatGap 的 499/504 分类、challengeLeaseError 的本地失败分流）。
+export const __testables = { takeChatGap, challengeLeaseError }
+
 const CATALOGUE_HEADERS = {
   accept: "application/json",
   "user-agent": UA,
@@ -341,9 +384,10 @@ const CATALOGUE_HEADERS = {
 }
 
 export async function listCatalogue({ statusBase = "https://duck.ai", fetchImpl = fetch, signal } = {}) {
+  const plainFetch = plainFetchFor(fetchImpl, CATALOGUE_TIMEOUT_MS)
   let response
   try {
-    response = await fetchImpl(`${String(statusBase).replace(/\/+$/, "")}${MODELS_PATH}`, {
+    response = await plainFetch(`${String(statusBase).replace(/\/+$/, "")}${MODELS_PATH}`, {
       headers: CATALOGUE_HEADERS,
       signal: withTimeout(signal, 6_000),
     })
@@ -374,7 +418,8 @@ const STATUS_HEADERS = {
 
 // /status 不校验指纹，普通 fetch 即可；带上订阅 token 时返回该账号的额度窗口。
 export async function readStatus({ authorization, fetchImpl = fetch, chatBase = "https://duck.ai", signal } = {}) {
-  const response = await fetchImpl(`${String(chatBase).replace(/\/+$/, "")}${STATUS_PATH}`, {
+  const plainFetch = plainFetchFor(fetchImpl, STATUS_TIMEOUT_MS)
+  const response = await plainFetch(`${String(chatBase).replace(/\/+$/, "")}${STATUS_PATH}`, {
     method: "GET",
     headers: { ...STATUS_HEADERS, ...(authorization ? { authorization } : {}) },
     signal: withTimeout(signal, STATUS_TIMEOUT_MS),
@@ -397,7 +442,8 @@ export async function refreshSubscriptionToken(refreshCookie, { fetchImpl = fetc
   const cookie = String(refreshCookie ?? "").trim()
   if (!cookie) throw new ApiError("没有保存 refresh cookie，无法自动续期", { status: 401, code: CODES.signInRequired, signIn: "expired" })
   const header = cookie.includes("=") ? cookie : `ddg_auth_refresh_token=${cookie}`
-  const response = await fetchImpl(QUACK_TOKEN_URL, {
+  const plainFetch = plainFetchFor(fetchImpl, 15_000)
+  const response = await plainFetch(QUACK_TOKEN_URL, {
     method: "GET",
     headers: { accept: "application/json", "user-agent": UA, cookie: header, referer: "https://duck.ai/" },
     signal: withTimeout(signal, 15_000),
@@ -435,7 +481,19 @@ export async function refreshSubscriptionToken(refreshCookie, { fetchImpl = fetc
       },
     )
   }
-  if (!response.ok) throw new ApiError(`刷新订阅 token 失败：HTTP ${response.status}`, { status: 502, code: CODES.upstreamError })
+  if (!response.ok) {
+    // 早先兜底把 429/5xx 一律压成 502 upstreamError：429 丢掉限流语义（无 retryHint → 网关按
+    // failRate 指数重试 30–50s 挂死，正是 errors.mjs 注释批判的路径）；5xx 应 503+upstream；
+    // 上游原因也不读。改为读 body 走 classifyUpstream 同源分类，401/403 特判保持不变（第十轮）。
+    const text = await response.text().catch(() => "")
+    const mapped = classifyUpstream(response.status, text)
+    throw new ApiError(mapped.message || `刷新订阅 token 失败：HTTP ${response.status}`, {
+      status: response.status,
+      code: mapped.code,
+      retryHint: mapped.retryHint ?? "",
+      signIn: response.status === 401 ? "expired" : (mapped.signIn ?? ""),
+    })
+  }
   const json = await response.json().catch(() => null)
   // 归一化 + 校验：早先 `if (!access)` 会把 "   "（全空白）与数字 12345 当合法 token 落库，
   // 结果是账号变成「空白 key 的订阅账号」——isAnonymous=false 但请求必被上游拒。

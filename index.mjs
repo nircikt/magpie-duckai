@@ -90,12 +90,17 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
   const refreshCatalogue = () => {
     if (catalogueInFlight) return catalogueInFlight
     catalogueInFlight = (async () => {
+      // generation 必须在 try 外声明：早先 const 在 try 块里，catch 引用它 → 任何目录拉取失败
+      // （网络失败/超时/5xx/非 JSON）都变成 ReferenceError —— markCatalogueFailure 永不执行
+      // （失败退避失效 → 每次 models() 都重打 /models）、refresh-models 卡片动作直接抛错。
+      // 初值 -1：连 models.mjs import 都失败时，catch 里 current !== -1 恒真 → 保守跳过失败退避。
+      let generation = -1
       try {
         const [{ listCatalogue }, models] = await Promise.all([
           import("./src/upstream.mjs"),
           import("./src/models.mjs"),
         ])
-        const generation = models.catalogueGenerationNow()
+        generation = models.catalogueGenerationNow()
         const payload = await listCatalogue({
           statusBase: chatBase,
           fetchImpl,

@@ -207,8 +207,12 @@ class Worker {
     // kill() 时正在提交的异步写会在 stdin 上派发 EOF/ECONNRESET；不挂监听就冒泡成 uncaughtException 崩宿主。
     proc.stdin?.on("error", () => {})
     proc.stderr?.on("error", () => {})
-    proc.on("error", () => {
+    proc.on("error", (error) => {
       this.dead = true
+      // spawn 失败（ENOENT：解释器运行中被卸载）时 Node 不派发 exit，runTask 收到的只有
+      // stdin 为 null 的 TypeError —— 消息不含 ENOENT，探测缓存永不清 → 每个请求白 spawn 一次、
+      // 永远得不到「请安装 python」的清晰报错。把错误落到 channel.failure 走正规路径（第十轮）。
+      this.channel?.abort(error)
     })
     proc.stderr?.resume?.()
     const channel = channelOf(proc.stdout)
