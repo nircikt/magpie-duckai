@@ -1,3 +1,16 @@
+# 1.1.25
+
+**第二十四轮：审计清单「全修」批次**（283 → 300 个离线单测，新增 `tests/audit-round24.test.mjs` 17 条）。七项一次落地，每项独立可回滚。
+
+- **A1 请求间隔 `MINIMUM_GAP_MS` 1500→300**（`src/context.mjs`）。第二十三轮实测绕过间隔连发 3 次全 200（实际 POST 间隔 ~1.25s），上游无强制 1.5s；1500 是早期怕风控的保守值，短请求/重试/降级路径每轮白等最多 1200ms。300ms 保留最小串行余量，429 仍由 invalidate+60s 退避兜底。回滚即改回 1500；上线后观察路由日志 429 率。
+- **A2 worker 保温 5min→30min**（`src/cffi-transport.mjs` `WORKER_IDLE_REAP_MS`）。实测冷启动罚时 300–400ms（spawn + import curl_cffi + TLS 握手），间歇使用每 5 分钟重付一次；一个常驻 python 实测 ~30MB，保温代价可忽略。
+- **A3 chat 路径「只有图像帧、零正文」→ 422 指路生图端点**（`src/relay.mjs`）。实测网关把生图意图路由到 chat 模型时，上游回 generated-image 帧 + [DONE] 零正文，chat 路径丢弃图像帧后退化成 502「出口被风控/换代理」——误导且触发重试，而上游其实已成功出图（白烧一轮 15.9s）。现在 `collectFrames` / `streamToOpenAI` 两路同源：无正文但有图像帧 → `imageOnlyError()` 422 + signIn:kept + 明确指路 `POST /images/generations（model=gpt-image-2-5）`。有正文时图像帧照旧忽略；真空回答语义不变。
+- **A4 双层 JSON 信封 message 剥壳**（`src/errors.mjs` `denestMessage`）。实测 422 location-permission 帧的落账文案带原始 `{"message":"…` 前缀（message 字段本身又是一层 JSON 字符串）。最多剥 3 层、只认 message/detail/reason 键；普通正文原样保留。`parseUpstreamBody` 统一接入，HTTP body 层与 SSE 帧层同源。
+- **A5 `openChatStream` 连续失败兜底 throw 补 `signIn` 透传**（`src/upstream.mjs`）。当前可重试路径（400/418）signIn 恒空、无实际差异，但与单次失败重抛口径对齐，防将来扩大重试范围时把「登录失效」静默降级成普通上游错误。
+- **B6 真并行：transport 每出口 2-worker 池 + 宿主 `maxConcurrency=2`**（`src/cffi-transport.mjs` + `index.mjs`）。第二十三轮实测单 worker 的 `busy` 占住到流读完，「并发 2」实为排队（1390/3394ms 串行）。现在 `pickWorker` 池内调度：空闲优先 → 池未满新建 → 全忙排最短队；closed 剔除、dead 未 closed 的原地 respawn 复用；`closeTransport` 关闭全部池。挑战链 mutex 保证滚动挑战协议在并行下仍然正确。两处必须同步改（单改一边=排队），回滚两处一起改回 1。
+- **B7 挑战 lease 看门狗**（`src/challenge.mjs`）。调用方契约是 finally 必 release()，生产 openChatStream 恒守约；但任何未来路径漏 release 都会把 FIFO mutex 永久堵死（审计探针实测 200s+ 全队列挂起）。现在超过 `leaseWatchdogMs`（默认 240s > CHAT_TIMEOUT_MS 180s，正常长流绝不误杀；构造器可注入）强制放行 + 丢弃缓冲挑战（持有者没 commit，滚动链已断，下个请求重新 /status）+ `stats.leaseWatchdogFires` 计数。迟到 release 幂等 no-op。
+- 验证：`tests 300/300`、`check 71/71`；网关非流式/流式/错误模型三路径 + `provider test` 全绿（见发布记录）。
+
 # 1.1.24
 
 **第二十三轮自检**（279 → 283 个离线单测）。这一轮把「插件自己的环境问题」和「上游的临时故障」分开——前者重试一万次也不会好，却被当成后者反复重试。

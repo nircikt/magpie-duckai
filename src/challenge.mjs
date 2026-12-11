@@ -284,6 +284,12 @@ export class ChallengeManager {
     // v2.62: an unsolved rolling challenge that sat around for too long is stale; refetching /status is
     // safer than sending a challenge the upstream may already consider superseded (observed validity >72s).
     this.pendingTtlMs = config.pendingTtlMs ?? 120 * 1000;
+    // lease 看门狗（第二十三轮 B7）：调用方契约是 finally 里必 release()，生产
+    // openChatStream 恒守约；但任何未来路径漏 release 都会把 FIFO mutex 永久堵死
+    //（审计探针实测 200s+ 全队列挂起）。兜底：超过 leaseWatchdogMs 强制释放并丢弃
+    // 缓冲挑战（持有者没 commit，滚动链已断，下一个请求重新 /status 最安全）。
+    // 默认 240s > CHAT_TIMEOUT_MS(180s)：正常长流绝不会被误杀。测试可注入小值。
+    this.leaseWatchdogMs = Number(config.leaseWatchdogMs) > 0 ? Number(config.leaseWatchdogMs) : 240 * 1000;
     this.logger = config.logger || null;
     // v2.3: every outbound request must go through the proxy-aware fetch when configured.
     this.fetchImpl = typeof config.fetchImpl === 'function' ? config.fetchImpl : globalThis.fetch;
@@ -316,6 +322,7 @@ export class ChallengeManager {
       externalChallenges: 0,
       externalChallengeSkips: 0,
       stalePendingDropped: 0,
+      leaseWatchdogFires: 0,
       versionRefreshes: 0,
       solves: 0,
       solveErrors: 0,
@@ -408,6 +415,22 @@ export class ChallengeManager {
       const source = this._lastSolveSource;
       this._solved = null; // consumed by this request
       let released = false;
+      // 看门狗：漏 release 的持有者最多堵 leaseWatchdogMs，之后强制放行并丢弃缓冲挑战。
+      // 触发时仍持锁（release 尚未调用），同步清状态再 release() 不会与下一个持有者竞态。
+      const watchdog = setTimeout(() => {
+        if (released) return;
+        released = true;
+        this._stats.leaseWatchdogFires += 1;
+        this._stats.lastError = 'lease-watchdog';
+        this._solved = null;
+        this._pending = null;
+        this._pendingAt = 0;
+        this.logger?.warn?.(
+          `[duckai] challenge lease held > ${this.leaseWatchdogMs}ms without release; force-releasing (caller bug)`,
+        );
+        release();
+      }, this.leaseWatchdogMs);
+      watchdog.unref?.();
       return {
         header,
         source,
@@ -416,6 +439,7 @@ export class ChallengeManager {
         release: () => {
           if (released) return;
           released = true;
+          clearTimeout(watchdog);
           release();
         }
       };

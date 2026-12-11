@@ -180,6 +180,32 @@ export function unwrapEnvelope(json) {
   return node
 }
 
+// message 本身可能又是一层 JSON 字符串（双层信封：{"message":"{\"message\":\"…\"}"}）。
+// 第二十三轮实测 422 location-permission 帧：网关落账文案带原始 `{"message":"…` 前缀，
+// 与同源 uiComponentError 的干净文案外观不一致。最多剥 3 层，只认带 message/detail/reason
+// 的对象形状；普通正文（哪怕以 { 开头的合法可解析文本）解不出这三个键就原样保留。
+export function denestMessage(text) {
+  let value = String(text ?? "")
+  for (let depth = 0; depth < 3; depth++) {
+    const trimmed = value.trim().replace(/^\uFEFF/, "")
+    if (!trimmed.startsWith("{")) break
+    let inner
+    try {
+      inner = JSON.parse(trimmed)
+    } catch {
+      break
+    }
+    const next =
+      (typeof inner?.message === "string" && inner.message) ||
+      (typeof inner?.detail === "string" && inner.detail) ||
+      (typeof inner?.reason === "string" && inner.reason) ||
+      ""
+    if (!next) break
+    value = next
+  }
+  return value
+}
+
 export function parseUpstreamBody(text) {
   const raw = String(text ?? "").trim().replace(/^\uFEFF/, "")
   const empty = { raw: "", type: "", status: 0, message: "", code: "", overrideCode: "", json: null }
@@ -196,16 +222,17 @@ export function parseUpstreamBody(text) {
   json = unwrapEnvelope(json)
   if (!json) return { ...empty, raw }
   const env = envelopeOf(json)
-  const message =
+  const message = denestMessage(
     (typeof json.error === "string" && json.error) ||
-    (typeof json.error?.message === "string" && json.error.message) ||
-    (typeof json.message === "string" && json.message) ||
-    (typeof json.detail === "string" && json.detail) ||
-    (typeof json.reason === "string" && json.reason) ||
-    (typeof env.message === "string" && env.message) ||
-    (typeof env.detail === "string" && env.detail) ||
-    (typeof env.reason === "string" && env.reason) ||
-    ""
+      (typeof json.error?.message === "string" && json.error.message) ||
+      (typeof json.message === "string" && json.message) ||
+      (typeof json.detail === "string" && json.detail) ||
+      (typeof json.reason === "string" && json.reason) ||
+      (typeof env.message === "string" && env.message) ||
+      (typeof env.detail === "string" && env.detail) ||
+      (typeof env.reason === "string" && env.reason) ||
+      "",
+  )
   return {
     raw,
     type: typeof json.type === "string" ? json.type : typeof env.type === "string" ? env.type : "",

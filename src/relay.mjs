@@ -17,6 +17,17 @@ export function uiComponentError(names) {
   return new ApiError(detail, { status: 422, code: CODES.upstreamError, signIn: "kept" })
 }
 
+// 上游对这条「聊天」请求生成了图像而无文本（第二十三轮实测：网关把生图意图路由到
+// chat 模型时，上游回 generated-image 帧 + [DONE]、零正文）。chat 路径把 image 帧丢弃后
+// 退化成 EMPTY_ANSWER 502「出口被风控/换代理」—— 误导且触发网关重试，而上游其实已经
+// 成功出图（白烧一轮 15.9s）。422 + 明确指路：确定性结果，重试/换代理都无效。
+export function imageOnlyError() {
+  return new ApiError(
+    "Duck.ai 对这条请求生成了图像而不是文本，聊天通道无法交付图像输出。请改用 POST /images/generations（model=gpt-image-2-5 或省略），把同样的描述作为 prompt 传入。",
+    { status: 422, code: CODES.upstreamError, signIn: "kept" },
+  )
+}
+
 // 注：早先这里还有一个 export function stripMarkers(text) + 全局 CONTROL_MARKER 正则，
 // 对整帧无锚剥离所有控制标记。生产路径早已改成「只剥帧尾」（splitTailMarkers / TAIL_MARKERS），
 // 它只剩一条自测在喂自己 → 假绿 + 死代码，已删除。要剥标记一律走 readFrame。
@@ -533,6 +544,7 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
   let sawText = false
   let closed = false
   let limitReached = false
+  let sawImage = false
   const uiNames = new Set()
 
   return new ReadableStream({
@@ -579,6 +591,7 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
             const read = readFrame(frame)
             if (read.kind === "error") throw errorFromFrame(read.payload)
             if (read.kind === "ui" && read.name) uiNames.add(read.name)
+            if (read.kind === "image") sawImage = true
             if (read.limitReached) limitReached = true
             if (read.kind === "reasoning") {
               if (!read.final) sendReasoning(read.reasoning)
@@ -602,9 +615,12 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
         if (!sawText && !sentReasoning) {
           // 无正文但上游给了交互式组件：与 collectFrames 同源，给可操作的真实原因（422），
           // 别误报「空回答 / 换代理」。errorFrame 会带上 422 与文案。
+          // 只有图像帧同理：上游已成功出图，指路 /images/generations（422，不重试）。
           throw uiNames.size > 0
             ? uiComponentError([...uiNames])
-            : new ApiError(EMPTY_ANSWER, { status: 502, code: CODES.upstreamError })
+            : sawImage
+              ? imageOnlyError()
+              : new ApiError(EMPTY_ANSWER, { status: 502, code: CODES.upstreamError })
         }
         sendRole()
         // finish_reason 不再写死 "stop"：上游自报 [LIMIT_CONVERSATION:...] 说明这轮被限额截断，
@@ -665,12 +681,14 @@ export async function collectFrames(source, { signal, onCancel, idleMs } = {}) {
   const chunks = []
   let reasoning = ""
   let limitReached = false
+  let sawImage = false
   const uiNames = new Set()
   try {
     for await (const frame of withIdleWatchdog(frames(source), { onCancel, signal, ...(idleMs ? { idleMs } : {}) })) {
       const read = readFrame(frame)
       if (read.kind === "error") throw errorFromFrame(read.payload)
       if (read.kind === "ui" && read.name) uiNames.add(read.name)
+      if (read.kind === "image") sawImage = true
       if (read.limitReached) limitReached = true
       if (read.kind === "reasoning") {
         // final:true 是 done 帧的完整摘要：优先用它（替换增量累积），避免与 text-delta 重复计数。
@@ -694,6 +712,11 @@ export async function collectFrames(source, { signal, onCancel, idleMs } = {}) {
   // 而是上游需要交互授权。给出可操作的真实原因（422，不触发网关重试），别误报「换代理」。
   if (content.length === 0 && thought.length === 0 && uiNames.size > 0) {
     throw uiComponentError([...uiNames])
+  }
+  // 只有图像帧、零正文：上游已成功出图，chat 通道交付不了 —— 指路生图端点（422），
+  // 与 streamToOpenAI 同源；别落进 empty → EMPTY_ANSWER 502「风控/换代理」误导。
+  if (content.length === 0 && thought.length === 0 && sawImage) {
+    throw imageOnlyError()
   }
   // 思考模型只输出 reasoning、无正文时不算空回答：否则非流式回 502、
   // 流式回 200 + reasoning_content，同一份上游产出两条路径结论相反。

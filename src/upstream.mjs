@@ -448,6 +448,10 @@ export async function openChatStream({
     status: lastFailure?.status ?? 502,
     code: lastFailure?.code ?? CODES.challengeFailed,
     retryHint: lastFailure?.retryHint ?? "",
+    // 跨路径口径一致（O1）：上面单次失败的重抛带 signIn，连续失败的兜底也必须带。
+    // 当前可重试路径（400/418）的 signIn 恒为空、无实际差异，但将来若扩大重试范围
+    // （如 403 authish），漏传会把「登录失效」静默降级成普通上游错误。
+    signIn: lastFailure?.signIn ?? "",
   })
 }
 

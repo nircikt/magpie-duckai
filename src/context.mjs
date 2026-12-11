@@ -59,7 +59,11 @@ export const CHARS_PER_TOKEN = 4
 // 这里声明的是本通道实际能送进去的上限，避免填模型印象值导致 agent 提前压缩。
 export const CONTEXT_TOKENS = Math.floor(CONTEXT_BUDGET_CHARS / CHARS_PER_TOKEN)
 
-export const MINIMUM_GAP_MS = 1_500
+// 第二十三轮实测：绕过间隔连发 3 次全 200（实际 POST 间隔 ~1.25s），上游无强制 1.5s；
+// 1500 是早期怕风控拍的保守值，短请求/重试/降级路径每轮白等最多 1200ms。
+// 300ms 保留最小串行余量（防同毫秒burst），429 仍由 invalidate+60s 退避兜底。
+// 回滚即改回 1_500；上线后观察路由日志 429 率。
+export const MINIMUM_GAP_MS = 300
 export const RATE_LIMIT_BASE_MS = 60_000
 export const RATE_LIMIT_CAP_MS = 1_800_000
 

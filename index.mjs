@@ -474,7 +474,10 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
     auth: {
       provider: PROVIDER,
       icon: ICON,
-      maxConcurrency: 1,
+      // 真并行（第二十三轮）：transport 层已是每出口 2-worker 池（POOL_SIZE=2），
+      // 宿主并发与池对齐才有意义 —— 单改这里而池为 1 只会把并行变成排队。
+      // 挑战链 mutex 保证滚动挑战协议在并行下仍然正确；429 由退避兜底。回滚改回 1。
+      maxConcurrency: 2,
       refreshLead: 10 * 60 * 1000,
 
       methods: [

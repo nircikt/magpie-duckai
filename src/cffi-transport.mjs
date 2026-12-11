@@ -2,7 +2,9 @@
 // 每个出口（proxy）一个常驻 python worker，进程内用 curl_cffi.Session 复用 TLS 连接：
 // 省掉每请求的进程冷启动（~50ms）+ import curl_cffi（~250ms）+ 重新握手（~600–1000ms）。
 // 协议：stdin 每行一个请求 JSON；stdout 先一行元数据，然后原始字节流，最后 __END_<id>__。
-// worker 串行处理请求（maxConcurrency=1），空闲 5 分钟回收，dispose 时全部关闭。
+// 单个 worker 串行处理请求（busy 占住到流读完）；每个出口（proxy）一个 **worker 池**
+// （POOL_SIZE=2，与 index.mjs auth.maxConcurrency=2 对齐）才有真并行 —— 第二十三轮实测
+// 单 worker 时「并发 2」实为排队（1390/3394ms 串行）。空闲 30 分钟回收，dispose 时全部关闭。
 import { spawn } from "node:child_process"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -15,7 +17,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SCRIPT = path.join(HERE, "..", "bin", "transport.py")
 
 const RAW_IDLE_MS = 60_000 // 传输层原始字节空闲上限（上游完全静默时及时断开）
-const WORKER_IDLE_REAP_MS = 5 * 60_000 // worker 空闲回收
+// worker 空闲回收：5min→30min（第二十三轮）。实测冷启动罚时 300–400ms（spawn+import
+// curl_cffi+TLS 握手），间歇使用场景每 5 分钟就要重付一次；一个常驻 python 实测 ~30MB，
+// 保温 30 分钟的代价可忽略。回滚即改回 5 * 60_000。
+const WORKER_IDLE_REAP_MS = 30 * 60_000
 
 const CANDIDATES =
   process.platform === "win32"
@@ -607,7 +612,31 @@ class Worker {
   }
 }
 
-const workers = new Map() // proxyKey -> Worker
+// 每出口 worker 池上限。与 index.mjs auth.maxConcurrency 同步改：单改宿主并发而池仍为 1
+// 只会把并行变成排队（worker.busy 占住到流读完）。挑战链 mutex 保证协议正确性不受并行影响。
+const POOL_SIZE = 2
+const workers = new Map() // proxyKey -> Worker[]
+
+// 池内调度：优先空闲 worker；池未满且全忙 → 新建；全忙且满 → 排队最短的。
+// 只剔除 closed（显式关闭）的 worker：dead 但未被 close 的（空闲回收/崩溃）由
+// ensureProc 在下次请求时原地 respawn，对象仍可复用。
+function pickWorker(pool, argv, effProxy) {
+  for (let i = pool.length - 1; i >= 0; i--) {
+    if (pool[i].closed) pool.splice(i, 1)
+  }
+  const idle = pool.find((w) => !w.busy && w.queue.length === 0)
+  if (idle) return idle
+  if (pool.length < POOL_SIZE) {
+    const worker = new Worker(argv, effProxy)
+    pool.push(worker)
+    return worker
+  }
+  let best = pool[0]
+  for (const w of pool) {
+    if (w.queue.length < best.queue.length) best = w
+  }
+  return best
+}
 
 export async function cffiFetch({ url, method = "POST", headers, body, timeoutMs = 180_000, impersonate = IMPERSONATE, proxy, signal } = {}) {
   const argv = await resolvePython()
@@ -625,11 +654,12 @@ export async function cffiFetch({ url, method = "POST", headers, body, timeoutMs
     )
   }
   const effProxy = proxy || effectiveProxy()
-  let worker = workers.get(effProxy)
-  if (!worker) {
-    worker = new Worker(argv, effProxy)
-    workers.set(effProxy, worker)
+  let pool = workers.get(effProxy)
+  if (!pool) {
+    pool = []
+    workers.set(effProxy, pool)
   }
+  const worker = pickWorker(pool, argv, effProxy)
   worker.argv = argv
   try {
     return await worker.request({ url, method, headers, body, timeoutMs, impersonate, proxy: effProxy, signal })
@@ -651,7 +681,9 @@ export async function cffiFetch({ url, method = "POST", headers, body, timeoutMs
 
 export function closeTransport() {
   // 排队中的任务必须被拒绝、且不允许在旧 Worker 上 respawn 出「未跟踪」的 python 进程。
-  for (const worker of workers.values()) worker.close()
+  for (const pool of workers.values()) {
+    for (const worker of pool) worker.close()
+  }
   workers.clear()
 }
 
@@ -665,6 +697,9 @@ export const __testables = {
   readLine,
   SCRIPT,
   resolvePython,
+  pickWorker,
+  POOL_SIZE,
+  pools: workers,
   pythonProbe: {
     setImpl: (fn) => {
       probeImpl = typeof fn === "function" ? fn : probe
