@@ -53,9 +53,17 @@ export function effectiveProxy() {
   )
 }
 
-// 异步探测，永久缓存（解释器路径极少变化）；失败时由调用方 invalidate 后重探。
+// 异步探测：命中的解释器永久缓存（路径极少变化）；**没命中**的结果只挡一小段时间。
+// 早先只存 `{ argv: null }` 而不看它（短路条件是 `resolved?.argv`），等于负结果完全不缓存：
+// 没装 curl_cffi 的机器上，每个请求都要把 candidates() 里的二十来个位置重新 spawn 一遍。
+// 实测每次 ENOENT ~1ms、存在但 import 失败 ~150ms，最坏 ~20ms–3s/请求的纯浪费（第十二轮）。
+const PYTHON_MISS_TTL_MS = 30_000
 let resolved = null // { argv }
 let resolving = null
+let pythonMissUntil = 0 // 负缓存截止时间戳（0 = 没有负缓存）
+let pythonMissTtlMs = PYTHON_MISS_TTL_MS
+let probeImpl = probe // 仅测试注入：真实路径永远是下面的 probe()
+let probeCalls = 0 // 仅测试观测：本次负缓存窗口内实际 spawn 了多少个候选
 
 function probe(argv) {
   return new Promise((resolve) => {
@@ -87,17 +95,28 @@ function probe(argv) {
   })
 }
 
+// 「依赖可能变了」时的唯一失效入口（cffiFetch 的 ENOENT/EPIPE 路径、测试复位）。
+// 负缓存必须一起清：用户刚装好 python 却被旧负结果挡住 30 秒，是比省下 20ms 更糟的体验。
+function invalidatePython() {
+  resolved = null
+  pythonMissUntil = 0
+}
+
 async function resolvePython() {
   if (resolved?.argv) return resolved.argv
+  if (pythonMissUntil && Date.now() < pythonMissUntil) return null
   if (resolving) return resolving
   resolving = (async () => {
     for (const argv of candidates()) {
-      if (await probe(argv)) {
+      probeCalls += 1
+      if (await probeImpl(argv)) {
         resolved = { argv }
+        pythonMissUntil = 0
         return argv
       }
     }
     resolved = { argv: null }
+    pythonMissUntil = Date.now() + pythonMissTtlMs
     return null
   })().finally(() => {
     resolving = null
@@ -616,7 +635,8 @@ export async function cffiFetch({ url, method = "POST", headers, body, timeoutMs
       error?.code === "EPIPE" ||
       /ENOENT|EPIPE|spawn|找不到可用的 python|pip install curl_cffi/i.test(String(error?.message ?? error))
     ) {
-      resolved = null
+      // 负缓存一起清：依赖刚被装上/修好时下一个请求就该重探，不许被旧负结果挡住（第十二轮）。
+      invalidatePython()
     }
     throw error
   }
@@ -631,4 +651,26 @@ export function closeTransport() {
 export const TRANSPORT_ARCH = "curl_cffi-persistent-worker-session-reuse"
 
 // 离线回归测试注入假进程用（正常路径永远走 node:child_process 的 spawn）。
-export const __testables = { Worker, channelOf, readLine, SCRIPT }
+// pythonProbe 三件套（setProbe/state/reset）只服务「负缓存」回归，生产路径不碰。
+export const __testables = {
+  Worker,
+  channelOf,
+  readLine,
+  SCRIPT,
+  resolvePython,
+  pythonProbe: {
+    setImpl: (fn) => {
+      probeImpl = typeof fn === "function" ? fn : probe
+    },
+    setMissTtl: (ms) => {
+      pythonMissTtlMs = Number(ms) > 0 ? Number(ms) : PYTHON_MISS_TTL_MS
+    },
+    reset: () => {
+      invalidatePython()
+      pythonMissTtlMs = PYTHON_MISS_TTL_MS
+      probeCalls = 0
+      probeImpl = probe
+    },
+    state: () => ({ resolved: resolved?.argv ?? null, missUntil: pythonMissUntil, calls: probeCalls }),
+  },
+}

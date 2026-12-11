@@ -1,3 +1,13 @@
+# 1.1.13
+
+**第十三轮自检**（206 → 210 个离线单测，契约体检 71 项保持全绿）。本轮先落地上一轮留档的性能项，再把传输层并发/取消、异常消息形状两条线上路径实测一遍。
+
+- **解释器探测的负结果完全不缓存**（cffi-transport.mjs，P2，实测）：`resolvePython()` 命中后永久缓存，但「没命中」只存成 `{ argv: null }`，而短路条件看的是 `resolved?.argv` —— 等于负结果压根不缓存：没装 curl_cffi 的机器上，**每个请求**都要把 `candidates()` 里二十来个位置重新 spawn 一遍（Windows 含 `py/python/python3` + `C:\Python313|312|311|310|39` + `%LOCALAPPDATA%\Programs\Python\*`）。修前实测连续 4 次请求 `8, 7, 8, 11 ms`（后续每次 8.7ms 纯浪费，装错版本的候选 `import curl_cffi` 失败可达 ~150ms/个）；修后 `10, 0, 0, 0 ms`。
+  - 实现：新增 `PYTHON_MISS_TTL_MS = 30_000` 负缓存截止时间戳；`invalidatePython()` 作为唯一失效入口（`cffiFetch` 的 ENOENT/EPIPE/spawn 路径、测试复位），**清 `resolved` 的同时清负缓存**——用户刚装好 python 却被旧负结果挡住 30 秒，比省下 20ms 糟糕得多。
+  - 4 条回归用例：① 探不到时第一次全量探测、窗口内 0 次 spawn；② 负缓存过期后自愈命中且命中后永久缓存；③ 并发调用只探测一轮（`resolving` 去重不被负缓存破坏）；④ 真实 ENOENT 之后 `resolved` 与负缓存同时清零（下一个请求立刻可重探）。
+  - 探测实现与观测点通过 `__testables.pythonProbe`（`setImpl` / `setMissTtl` / `state` / `reset`）注入，生产路径永远走真实 `probe()`，且 `reset()` 会把 TTL 与注入还原成出厂值。
+- **本轮复审结论（无新缺陷，附实测）**：`src/cffi-transport.mjs` 的 `Worker` 状态机（`busy` 只由 `pump/finishTask` 管理、`dead` 带 proc 归属判定、`kill` 先摘引用再 kill、`ensureProc` 不重置 `busy`、`failStream` 三条收尾路径、`firstPullTimer` 对 locked 流走 `channel.abort`）逐行看完；线上实测并发两条流式请求（`甲`/`乙` 各自正确、无串线）、中途断开后新请求 2370ms 正常完成；异常消息形状 `content` 数组分片 / `assistant tool_calls + tool 结果` / 仅 assistant / `max_tokens+stop` 四种全部 200 且语义正确；13 个模块全部可导入（0 失败）。
+
 # 1.1.12
 
 **第十二轮自检**（202 → 206 个离线单测，契约体检 71 项保持全绿）。本轮从「线上实证」入手：拿 `magpie provider refresh duckai` 当探针，直接把「插件取不到厂商模型列表」这条软失败钉成了硬 bug，并为这一类「用了没导入的常量」补了一台静态扫描器。
