@@ -21,6 +21,7 @@ import {
   catalogueFallback,
   catalogueStale,
   clampEffort,
+  defaultEffort,
   definitionFor,
   FELL_BACK,
   modelTable,
@@ -142,7 +143,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
 
   const modelsFor = (auth) => {
     const info = statusOf(auth)
-    return modelTable({ paidIds: info.paidIds })
+    return modelTable({ paidIds: info.paidIds, entitlements: info.entitlements })
   }
 
   // 额度卡片/签到面板刷新很勤，每次都打上游 /status 会白烧配额并可能撞 429：
@@ -204,14 +205,14 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
     // 不报错也不假装生效（README「请求参数」表逐条写明了处理）。限长只能靠提示词与上下文窗口裁剪。
     const includeUsage = body?.stream_options?.include_usage !== false
     const rawModel = body?.model
-    const definition = definitionFor(rawModel, { paidIds: info.paidIds })
+    const definition = definitionFor(rawModel, { paidIds: info.paidIds, entitlements: info.entitlements })
     if (!definition) {
       return errorResponse(
         404,
         CODES.modelNotFound,
         // 宿主会在 provider 错误前面再加一层 "Duck.ai: " 前缀，插件自己的文案再带 "Duck.ai"
         // 就成了 "Duck.ai: Duck.ai 没有这个模型：…"（实测网关 404 回包就是这个样子）。
-        `没有这个模型：${String(rawModel ?? "(空)")}。可用：${allModelIds({ paidIds: info.paidIds }).join("、")}`,
+        `没有这个模型：${String(rawModel ?? "(空)")}。可用：${allModelIds({ paidIds: info.paidIds, entitlements: info.entitlements }).join("、")}`,
       )
     }
     if (definition.id === IMAGE_MODEL_ID) {
@@ -243,6 +244,8 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         history,
         model: definition.id,
         reasoningEffort: effort,
+        // 降级重试用该模型自己的默认可用档：不能留空档（实测 gpt-5.4-mini 不带档位直接 400）。
+        fallbackEffort: defaultEffort(definition),
         webSearch,
         authorization: info.anonymous ? undefined : accessOf(auth),
         chatBase,
@@ -390,6 +393,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         model: IMAGE_TURN_MODEL,
         image: true,
         reasoningEffort: "none",
+        fallbackEffort: "none",
         authorization: info.anonymous ? undefined : accessOf(auth),
         chatBase,
         fetchImpl,
@@ -565,7 +569,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         const info = statusOf(auth)
         const status = await cachedStatus(auth, info, signal)
 
-        const table = modelTable({ paidIds: info.paidIds })
+        const table = modelTable({ paidIds: info.paidIds, entitlements: info.entitlements })
         // 生图模型不是对话模型：修前它被算进 freeCount（IMAGE_MODEL_DEF 的 tier 是 "free"），
         // 于是额度卡片报「6 个免费模型」而实际列出来 7 个 —— 数字和文案对不上。
         const chatModels = Object.entries(table).filter(([id]) => id !== IMAGE_MODEL_ID).map(([, model]) => model)

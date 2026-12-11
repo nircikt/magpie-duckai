@@ -1,8 +1,9 @@
 // 四轮自检回归：signal+超时叠加、refresh 403 WAF 不误杀账号、classifyUpstream 403 分层。
 import test from "node:test"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 
-import { challengeFetchFor, withTimeout, refreshSubscriptionToken } from "../src/upstream.mjs"
+import { buildChatBody, challengeFetchFor, shouldRetryBadRequest, withTimeout, refreshSubscriptionToken } from "../src/upstream.mjs"
 import { classifyUpstream } from "../src/errors.mjs"
 
 const abortOf = (signal) =>
@@ -126,4 +127,39 @@ test("challengeFetchFor：只设 HTTPS_PROXY 时挑战 GET 也走同一出口（
       else process.env[name] = value
     }
   }
+})
+// ===== 第十五轮：空体 400 也要走降级重试 =====
+// 实测：gpt-5.4-mini 请求不属于本账号的 medium 档 → 上游 400 + **空体**（2/2 复现）。
+// 修前 retryBadRequest 只认 type === "ERR_BAD_REQUEST"，空体拿不到 type → 400 立即抛出，
+// attempt 2 的降级形态（去掉 effort/联网）永远不可达，用户只看到「多为出口 IP 被风控」。
+test("shouldRetryBadRequest：400 空体也进降级重试，第 3 次不再重试", () => {
+  assert.equal(shouldRetryBadRequest(400, "", 0), true, "空体 400 必须可重试，否则降级形态不可达")
+  assert.equal(shouldRetryBadRequest(400, "", 1), true)
+  assert.equal(shouldRetryBadRequest(400, "", 2), false, "attempt 2 已是降级形态，不再重试")
+})
+
+test("shouldRetryBadRequest：显式 ERR_BAD_REQUEST 仍可重试，其他 400 类型不重试", () => {
+  assert.equal(shouldRetryBadRequest(400, "ERR_BAD_REQUEST", 0), true)
+  assert.equal(shouldRetryBadRequest(400, "ERR_BN_LIMIT", 0), false, "限流类 400 重试只会白烧挑战")
+  assert.equal(shouldRetryBadRequest(418, "ERR_CHALLENGE", 0), false)
+  assert.equal(shouldRetryBadRequest(429, "", 0), false)
+  assert.equal(shouldRetryBadRequest(500, "", 0), false)
+})
+// ===== 第十五轮：降级体重试必须带「该模型能接受的档位」=====
+// 实测（gpt-5.4-mini，2/2 复现）：不带 reasoningEffort 字段的 body → 400 ERR_BAD_REQUEST；
+// 带 "none" → 200。所以「最朴素的降级体」不能是「去掉档位」，必须是默认可用档。
+test("buildChatBody：空档位不写 reasoningEffort，默认档位写入（降级体不能靠省略字段）", () => {
+  const history = [{ role: "user", content: [{ type: "text", text: "x" }] }]
+  const blank = buildChatBody({ history, model: "gpt-5.4-mini", reasoningEffort: "" })
+  const none = buildChatBody({ history, model: "gpt-5.4-mini", reasoningEffort: "none" })
+  assert.equal("reasoningEffort" in blank, false, "空档位不写该字段（上游对缺字段按更高档处理 → 400）")
+  assert.equal(none.reasoningEffort, "none", "降级体必须显式带默认档")
+})
+
+test("openChatStream 的降级档参数默认空，显式传入才生效（避免老调用方行为漂移）", () => {
+  // 只验签名契约：不传 fallbackEffort 时默认值必须是空串，传入原样保留。
+  const src = readFileSync(new URL("../src/upstream.mjs", import.meta.url), "utf8")
+  assert.match(src, /fallbackEffort = "",/, "默认值必须是空串（保持老调用方行为）")
+  assert.match(src, /reasoningEffort: String\(fallbackEffort \?\? ""\)/, "降级体必须用 fallbackEffort 而不是写死空串")
+  assert.equal(src.includes('buildChatBody({ history, model, reasoningEffort: "", webSearch: false, image })'), false)
 })

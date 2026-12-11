@@ -33,6 +33,33 @@ function normalizeEfforts(list) {
   return (Array.isArray(list) ? list : []).map(String).filter(Boolean)
 }
 
+// 档位可见性：上游给每个思考档一张 accessTier 名单（如 gpt-5.4-mini 的
+// medium → ["pro","internal"]，none/low → ["free","plus","pro","internal"]）。
+// 名单里含 "free" = 谁都能用；否则只有持有对应权益的账号能用。
+// 修前完全忽略这张表：免费/匿名账号在 GUI 里能看到并选择 medium，请求发上去必然
+// 400 ERR_BAD_REQUEST（实测 2/2），而那条 400 的文案写的是「多为出口 IP 被风控」——
+// 用户照着换代理、重装插件都修不好，真因是档位不属于本账号。
+function effortGranted(tiers, mine) {
+  const list = Array.isArray(tiers) ? tiers.map((t) => String(t).toLowerCase()) : []
+  if (list.length === 0) return true // 没上报限制 → 视为可用（fail-open，不误伤）
+  if (list.includes("free")) return true // 免费档包含 = 任何账号都能用
+  // pro 是 plus 的超集：持 pro 的账号同时拥有 plus 档位。
+  for (const tier of mine) {
+    if (list.includes(tier)) return true
+    if (tier === "pro" && list.includes("plus")) return true
+  }
+  return false
+}
+
+/** 该账号实际可用的思考档（account 视角，与 GUI 展示同源）。 */
+export function effortsForAccount(def, entitlements = []) {
+  const efforts = def?.efforts ?? []
+  const access = def?.effortTiers
+  if (!access || efforts.length === 0) return efforts
+  const mine = new Set((Array.isArray(entitlements) ? entitlements : []).map((t) => String(t).toLowerCase()))
+  return efforts.filter((effort) => effortGranted(access[effort], mine))
+}
+
 function definitionOf(id) {
   if (id === IMAGE_MODEL_ID) return IMAGE_MODEL_DEF
   return (
@@ -113,6 +140,16 @@ export function adoptCatalogue(payload, { now = Date.now(), generation } = {}) {
     const rawEfforts = entry.supportedReasoningEffort
     // 显式空数组 = 该模型确实没有思考档；只有「字段缺失」才沿用先前的值与静态兜底。
     const efforts = Array.isArray(rawEfforts) ? normalizeEfforts(rawEfforts) : (prev?.efforts ?? fallback.efforts)
+    // 档位 → 权益名单：同一 id 多次出现时取并集（与 accessTier 同样的合并口径）。
+    const effortTiers = { ...(prev?.effortTiers ?? {}) }
+    if (Array.isArray(entry.reasoningEffortAccess)) {
+      for (const row of entry.reasoningEffortAccess) {
+        const effortId = String(row?.id ?? "").trim()
+        if (!effortId) continue
+        const tiers = Array.isArray(row?.accessTier) ? row.accessTier.map((t) => String(t).toLowerCase()) : []
+        effortTiers[effortId] = [...new Set([...(effortTiers[effortId] ?? []), ...tiers])]
+      }
+    }
     // 付费档位判定顺序：上游显式 tier 字段 → 静态表 → 上游 accessTier 推导 → 兜底 plus。
     // accessTier 只用于「静态表里没有的新模型」（P1-8：新付费模型此前落到兜底，付费用户看不到）；
     // 静态表已有的模型保持原档位，避免上游字段抖动把 plus 模型误升成 pro 专属。
@@ -130,6 +167,7 @@ export function adoptCatalogue(payload, { now = Date.now(), generation } = {}) {
       webSearch:
         (Array.isArray(entry.supportedTools) && entry.supportedTools.includes("WebSearch")) || prev?.webSearch === true,
       efforts,
+      effortTiers,
       explicitTier: explicitTierNow || (prev?.explicitTier ?? ""),
     })
   }
@@ -144,6 +182,7 @@ export function adoptCatalogue(payload, { now = Date.now(), generation } = {}) {
       vision: acc.vision,
       webSearch: acc.webSearch,
       efforts: acc.efforts,
+      effortTiers: acc.effortTiers,
     }
   })
   if (models.length === 0) return false
@@ -192,14 +231,15 @@ export function paidIdsFor(entitlements) {
   return [...ids]
 }
 
-export function modelTable({ paidIds = [] } = {}) {
+export function modelTable({ paidIds = [], entitlements = [] } = {}) {
   const allowed = new Set(paidIds)
   const table = {}
   const source = catalogue?.models?.length ? catalogue.models : null
   if (source) {
     for (const def of source) {
       if (def.tier !== "free" && !allowed.has(def.id)) continue
-      table[def.id] = magpieModel(def)
+      // 档位按本账号权益裁剪：GUI 上不给「选了必 400」的档位（见 effortsForAccount 注释）。
+      table[def.id] = magpieModel({ ...def, efforts: effortsForAccount(def, entitlements) })
     }
     if (allowed.size > 0) {
       for (const def of PAID_MODELS) if (allowed.has(def.id) && !table[def.id]) table[def.id] = magpieModel(def)
@@ -212,21 +252,21 @@ export function modelTable({ paidIds = [] } = {}) {
   return staticTable({ paidIds })
 }
 
-export function definitionFor(id, { paidIds = [] } = {}) {
+export function definitionFor(id, { paidIds = [], entitlements = [] } = {}) {
   const bare = String(id ?? "").trim().replace(/^(?:duckai|duck\.ai|duckduckgo)\//i, "")
   if (bare === IMAGE_MODEL_ID) return IMAGE_MODEL_DEF
   const source = catalogue?.models ?? []
   const live = source.find((m) => m.id === bare)
   if (live) {
     if (live.tier !== "free" && !paidIds.includes(live.id)) return null
-    return live
+    return { ...live, efforts: effortsForAccount(live, entitlements) }
   }
   const allowed = new Set(paidIds)
   return [...FREE_MODELS, ...PAID_MODELS.filter((m) => allowed.has(m.id))].find((m) => m.id === bare) ?? null
 }
 
-export function allModelIds({ paidIds = [] } = {}) {
-  return Object.keys(modelTable({ paidIds }))
+export function allModelIds({ paidIds = [], entitlements = [] } = {}) {
+  return Object.keys(modelTable({ paidIds, entitlements }))
 }
 
 export function defaultEffort(def) {

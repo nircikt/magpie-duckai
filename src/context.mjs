@@ -85,7 +85,7 @@ export const FREE_MODELS = Object.freeze([
   { id: "gpt-5.4-mini", name: "GPT-5.4 mini", tier: "free", vision: true, efforts: ["none", "low", "medium"], webSearch: true },
   { id: "claude-haiku-5-5", name: "Claude Haiku 5.5", tier: "free", vision: true, efforts: ["none", "low"], webSearch: true },
   { id: "mistral-small-2603", name: "Mistral Small 4", tier: "free", vision: false, efforts: [], webSearch: false },
-  { id: "tinfoil/gpt-oss-120b", name: "gpt-oss 120B", tier: "free", vision: false, efforts: ["low"], webSearch: false },
+  { id: "tinfoil/gpt-oss-120b", name: "gpt-oss 120B", tier: "free", vision: false, efforts: ["low"], webSearch: true },
   { id: "tinfoil/gemma4-31b", name: "Gemma 4 31B", tier: "free", vision: true, efforts: ["none", "low"], webSearch: true },
 ])
 

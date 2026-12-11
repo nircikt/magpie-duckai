@@ -1,3 +1,18 @@
+# 1.1.15
+
+**第十五轮自检**（212 → 221 个离线单测，契约体检 71 项保持全绿）。本轮把注意力放在「上游真实字段里我们没读的那一半」：拉下 live 目录逐字段对比，发现 `reasoningEffortAccess`（思考档的权益白名单）被完全忽略，直接导致免费/匿名账号选档必失败。
+
+- **P1：免费/匿名账号选「中等思考档」必 400，且报错文案指向错误方向**（`src/models.mjs` + `src/upstream.mjs`，实测）：上游 `/duckchat/v1/models` 给每个思考档一张 `accessTier` 名单——`gpt-5.4-mini` 的 `medium` 是 `["pro","internal"]`，`none`/`low` 才是 `["free","plus","pro","internal"]`。插件只读 `supportedReasoningEffort`（= 该模型支持的档位全集），于是 GUI 对免费账号也列出 `medium`，选它就必然 400。
+  - 修前实测（匿名通道，网关 `reasoning_effort=medium`）：**400 ERR_BAD_REQUEST，2/2 复现**；同模型 `none`/`low` → 200（1750ms / 1560ms）。400 的文案是「多为出口 IP 被风控（伴随 418 ERR_BN_LIMIT）或消息形状不合规」——用户照着换代理、重装插件都修不好，真因是档位不属于本账号。
+  - 修复：`adoptCatalogue` 采集 `reasoningEffortAccess`（同 id 多条目录取并集），新增 `effortsForAccount(def, entitlements)` 按「名单含 free 即人人可用；否则需持有名单里的权益，pro 视为 plus 超集」裁剪；`modelTable` / `definitionFor` / `allModelIds` 都接受 `entitlements`，`index.mjs` 四处调用点接 `info.entitlements`。`clampEffort` 于是自然回落默认档。
+  - 修后实测：匿名账号 `definitionFor("gpt-5.4-mini").efforts` = `["none","low"]`、`clampEffort(anon,"medium")` = `"none"` → 同一请求 **HTTP 200**；`pro` 账号 `efforts` = `["none","low","medium"]`、`clampEffort(pro,"medium")` = `"medium"`；`plus` 仍是 `["none","low"]`（medium 名单里没有 plus）。GUI 侧 `variants` 同步变化（匿名 `["none","low"]`，pro `["none","low","medium"]`）。
+- **P2：降级重试形同虚设——两处判据各自把路堵死**（`src/upstream.mjs`，实测）：
+  - ① 上游这种 400 **不带 body**（空体），`parseUpstreamBody("")` 的 `type` 是空串，而 `retryBadRequest` 只认 `type === "ERR_BAD_REQUEST"` → 400 立即抛出，第 3 次的降级形态永远不可达。新增 `shouldRetryBadRequest(status, type, attempt)`：400 且（type 是 ERR_BAD_REQUEST **或空**）且 attempt < 2 才重试；`ERR_BN_LIMIT` 这类限流 400 仍不重试（白烧挑战）。
+  - ② 降级体把档位写成 `reasoningEffort: ""`（= 不写该字段）。实测 `gpt-5.4-mini` **不带档位字段直接 400**（2/2），而 `"none"` → 200 —— 也就是说「最朴素的降级体」不是「没有档」，而是「该模型能接受的最朴素档」。新增 `fallbackEffort` 参数，`index.mjs` 传 `defaultEffort(definition)`（生图路径传 `"none"`）。
+  - 修前实测（强制送 `medium`，绕开裁剪）：400 抛出（4085ms 失败）。修后同一调用：attempt 0/1 吃 400 → attempt 2 用 `fallbackEffort: "none"` → **HTTP 200，7.4s，回答 "降级成功"、finish_reason: stop**。
+- **P3：`tinfoil/gpt-oss-120b` 的联网能力被漏报**（`src/context.mjs`）：live 目录里它的 `supportedTools` 含 `WebSearch`，实测 `web_search: true` → 200（1689ms），但静态兜底表写的是 `webSearch: false` → 目录取不到时 GUI 不显示「联网」标签、用户以为不支持。已改为 `true`，`tag` 变为「匿名可用 · 联网」。
+- **本轮其余复审结论（无新缺陷，附数据）**：网关边角 7 项全绿——省略/未知 model（400/404）、空 messages（400 文案准确）、messages 非数组、生图模型走 chat（400 提示改走 /images/generations）、100 条历史（200，3898ms，答案正确）、`stream_options.include_usage`（200，尾帧带 usage）；畸形 unicode 6 项全 200（孤立代理、NUL、控制字符、零宽/方向覆盖符）；6 并发流式（其中 3 条中途断开）后立刻再发 3 条全部成功（无串话、worker 未被打死）；`magpie quota duckai --json` 正常出卡片；`src/checkin.mjs`、`src/usage.mjs`、`src/images.mjs`（WebP VP8X/VP8L/VP8、BMP CORE/INFO、PNG、GIF 解码）逐行复审。
+
 # 1.1.14
 
 **第十四轮自检**（210 → 212 个离线单测，契约体检 71 项保持全绿）。本轮用 `--experimental-test-coverage` 找无人覆盖的代码面，把火力集中在覆盖率最低的签到账本（`src/state.mjs`，行覆盖 30.8%、函数覆盖 6.67%），用一个真并发的跨进程探针打出一个 P1 数据丢失。

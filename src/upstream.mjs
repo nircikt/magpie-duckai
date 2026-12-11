@@ -281,11 +281,24 @@ function markChatSent() {
   lastChatAt = Date.now()
 }
 
+// 400 是否值得降级重试：上游 400 常带空体（实测 gpt-5.4-mini + 不属于本账号的
+// medium 档 → 400 + 空体，2/2 复现），只认 ERR_BAD_REQUEST 时降级形态永远不可达。
+export function shouldRetryBadRequest(status, upstreamType, attempt) {
+  if (status !== 400) return false
+  if (attempt >= 2) return false
+  return upstreamType === "ERR_BAD_REQUEST" || !upstreamType
+}
+
 // chat：取挑战 → 发请求 → 提交滚动挑战；418 ERR_CHALLENGE 自动换新挑战重试一次。
 export async function openChatStream({
   history,
   model,
   reasoningEffort = "",
+  // 降级形态用的档位：调用方（index.mjs）传该模型的默认可用档。
+  // 不能直接「去掉档位字段」——实测 gpt-5.4-mini 不带档位字段时上游按更高档处理，
+  // 直接 400（`reasoningEffort: ""` → 400，2/2），而 `"none"` → 200。也就是说
+  // 降级体的「最朴素」必须是「该模型能接受的最朴素档」，不是「没有档」。
+  fallbackEffort = "",
   webSearch = false,
   image = false,
   authorization,
@@ -310,11 +323,20 @@ export async function openChatStream({
     } catch (error) {
       throw challengeLeaseError(error, signal)
     }
-    // 第 3 次尝试是降级形态：去掉 reasoningEffort 与联网开关，只发最朴素的对话体。
+    // 第 3 次尝试是降级形态：换成该模型的默认可用档（不是「去掉档位」，见 fallbackEffort 注释），
+    // 并关掉联网开关，只发最朴素的对话体。
     // 生图请求的降级必须保留 image 标志：早先降级成 image:false → 上游只能产文本 →
     // collectImages 必空 → 必然 502「没有给出图像」，白烧一次挑战与间隔（第十轮）。
     const attemptBody =
-      attempt < 2 ? body : buildChatBody({ history, model, reasoningEffort: "", webSearch: false, image })
+      attempt < 2
+        ? body
+        : buildChatBody({
+            history,
+            model,
+            reasoningEffort: String(fallbackEffort ?? ""),
+            webSearch: false,
+            image,
+          })
     let response
     try {
       // 间隔基准在「真要发」的这一刻才打点（见 takeChatGap 注释）：acquire 耗时与失败都不算。
@@ -355,7 +377,9 @@ export async function openChatStream({
     const retryChallenge = response.status === 418 && upstreamType === "ERR_CHALLENGE" && attempt === 0
     // 早先门槛 attempt === 1：独立 400（没先吃 418）永远立即抛出，降级体不可达；
     // 放宽为 attempt < 2 —— 400@0 也进重试（attempt 1 同形再试一次，attempt 2 走降级形态）。
-    const retryBadRequest = response.status === 400 && upstreamType === "ERR_BAD_REQUEST" && attempt < 2
+    // 「空体 400 也算」的理由见 shouldRetryBadRequest 注释：降级体（去掉 effort 与联网）
+    // 本就是为「形状/档位不合规」准备的，而这类 400 恰恰不带 type。
+    const retryBadRequest = shouldRetryBadRequest(response.status, upstreamType, attempt)
     if (retryChallenge) {
       await manager.invalidate("chat:418").catch(() => {})
       lastFailure = mapped

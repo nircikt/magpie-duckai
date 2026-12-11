@@ -291,3 +291,83 @@ test("声明层：live 目录构造出的模型也显式 tool_call=false 与 too
   assert.equal(Object.keys(cfg).includes("tool_call"), true)
   resetCatalogue()
 })
+
+// ===== 第十五轮：思考档按账号权益裁剪（reasoningEffortAccess）=====
+// 上游真实字段（实测 /duckchat/v1/models）：gpt-5.4-mini 的 medium 只给 pro/internal，
+// none/low 含 free。修前插件忽略这张表，免费/匿名账号在 GUI 里能选 medium，
+// 请求发上去必然 400（实测 2/2，且 400 文案写的是「多为出口 IP 被风控」）。
+const ACCESS_CATALOGUE = {
+  models: [
+    {
+      id: "gpt-5.4-mini",
+      name: "GPT-5.4 mini",
+      accessTier: ["free", "plus", "pro"],
+      supportedReasoningEffort: ["none", "low", "medium"],
+      reasoningEffortAccess: [
+        { id: "none", accessTier: ["free", "plus", "pro", "internal"], entityHasAccess: true },
+        { id: "low", accessTier: ["free", "plus", "pro", "internal"], entityHasAccess: true },
+        { id: "medium", accessTier: ["pro", "internal"], entityHasAccess: false },
+      ],
+      supportsImageUpload: true,
+      supportedTools: ["WebSearch"],
+    },
+  ],
+}
+
+test("思考档裁剪：匿名账号看不到需要 pro 的 medium 档", () => {
+  resetCatalogue()
+  adoptCatalogue(ACCESS_CATALOGUE)
+  const anon = definitionFor("gpt-5.4-mini", { paidIds: [], entitlements: [] })
+  assert.deepEqual(anon.efforts, ["none", "low"], "匿名账号只应拿到 free 名单含的档位")
+  assert.deepEqual(Object.keys(modelTable({ paidIds: [], entitlements: [] })["gpt-5.4-mini"].variants), ["none", "low"])
+  resetCatalogue()
+})
+
+test("思考档裁剪：pro 账号拿回 medium，plus 账号仍拿不到（名单里没有 plus）", () => {
+  resetCatalogue()
+  adoptCatalogue(ACCESS_CATALOGUE)
+  const pro = definitionFor("gpt-5.4-mini", { paidIds: ["gpt-5.4-mini"], entitlements: ["pro"] })
+  const plus = definitionFor("gpt-5.4-mini", { paidIds: ["gpt-5.4-mini"], entitlements: ["plus"] })
+  assert.deepEqual(pro.efforts, ["none", "low", "medium"])
+  assert.deepEqual(plus.efforts, ["none", "low"], "medium 的 accessTier 是 pro/internal，plus 不含")
+  assert.deepEqual(Object.keys(modelTable({ paidIds: ["gpt-5.4-mini"], entitlements: ["pro"] })["gpt-5.4-mini"].variants), [
+    "none",
+    "low",
+    "medium",
+  ])
+  resetCatalogue()
+})
+
+test("思考档裁剪：clampEffort 把无权档位回落成默认档（不再把 medium 送上游）", () => {
+  resetCatalogue()
+  adoptCatalogue(ACCESS_CATALOGUE)
+  const anon = definitionFor("gpt-5.4-mini", { paidIds: [], entitlements: [] })
+  assert.equal(clampEffort(anon, "medium"), "none", "修前这里原样返回 medium → 上游 400")
+  assert.equal(clampEffort(anon, "low"), "low")
+  const pro = definitionFor("gpt-5.4-mini", { paidIds: ["gpt-5.4-mini"], entitlements: ["pro"] })
+  assert.equal(clampEffort(pro, "medium"), "medium")
+  resetCatalogue()
+})
+
+test("思考档裁剪：上游没上报 reasoningEffortAccess 时不误伤（fail-open）", () => {
+  resetCatalogue()
+  adoptCatalogue({ models: [{ id: "gpt-6-luna", accessTier: ["free"], supportedReasoningEffort: ["none", "low", "medium"] }] })
+  const def = definitionFor("gpt-6-luna", { paidIds: [], entitlements: [] })
+  assert.deepEqual(def.efforts, ["none", "low", "medium"], "没有权益名单就没有依据裁剪")
+  resetCatalogue()
+})
+
+test("思考档裁剪：同一模型多条目录条目时权益名单取并集", () => {
+  resetCatalogue()
+  adoptCatalogue({
+    models: [
+      { id: "dup-effort", accessTier: ["free"], supportedReasoningEffort: ["none", "high"], reasoningEffortAccess: [{ id: "high", accessTier: ["pro"] }] },
+      { id: "dup-effort", accessTier: ["pro"], reasoningEffortAccess: [{ id: "high", accessTier: ["internal"] }] },
+    ],
+  })
+  const pro = definitionFor("dup-effort", { paidIds: ["dup-effort"], entitlements: ["pro"] })
+  assert.deepEqual(pro.efforts, ["none", "high"], "pro 命中并集里的 pro")
+  const anonDef = definitionFor("dup-effort", { paidIds: [], entitlements: [] })
+  assert.deepEqual(anonDef.efforts, ["none"], "high 只在 pro/internal 名单里 → 普通账号拿不到；none 没上报限制 → 保留")
+  resetCatalogue()
+})
