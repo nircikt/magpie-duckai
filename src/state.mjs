@@ -278,13 +278,24 @@ export function claimToday(key, { now = new Date() } = {}) {
         //    实测（1.1.6）：两个进程各 claim 150 个不同 key，300 个里偶尔只剩 299 ——
         //    A 在 load() 之后、rename 之前，B 写进了自己的键；A 的快照里没有 B 的键，
         //    A 覆盖之后 B 的键永久消失，而 A、B 各自的自我复核都已经通过了。
-        //    锁是 best-effort（LOCK_ATTEMPTS 次拿不到就无锁继续，绝不死等），
-        //    所以写完必须再读一次，把「我们快照里有、磁盘上却没有」的键补回去；
-        //    磁盘上更新的值一律保留（{ ...expected, ...after }），并集操作幂等且只增不减，
-        //    两个进程同时补写也会收敛。
-        const after = load()
-        const lost = Object.keys(expected).filter((k) => !Object.hasOwn(after, k))
-        if (lost.length) save({ ...expected, ...after, [id]: record })
+        //    1.1.7 修法：把补写从「单次 save」改成「循环到收敛」——补写本身也是一轮
+        //    「重读 → merge → 写」，同样可能被对端紧接着的写入盖掉（实测带 I/O 压力
+        //    连跑 15 轮，单次补写仍偶发 299/300）。每轮都以磁盘现状为准做并集
+        //    （{ ...expected, ...snapshot }：expected 里有而磁盘缺的键补回，磁盘上更新的
+        //    值一律保留），操作幂等且只增不减，A、B 双方都在补写时会收敛。
+        const expectedKeys = Object.keys(expected)
+        for (let repair = 0; repair < 10; repair++) {
+          const snapshot = load()
+          const missing = expectedKeys.filter((k) => !Object.hasOwn(snapshot, k))
+          if (!missing.length) break // 已收敛：磁盘上有我们该负责的全部键
+          if (!save({ ...expected, ...snapshot })) {
+            sleepSync(2)
+            continue
+          }
+          const verify = load()
+          if (expectedKeys.every((k) => Object.hasOwn(verify, k))) break
+          sleepSync(2) // 补写又被盖掉了：让别的进程放手再来一轮
+        }
         return { claimed: true, persisted: true, streak, record }
       }
       // 复核不通过（并发写者刚覆盖 / 降级写半截）：让别的进程放手再来一轮，避免空转重试。

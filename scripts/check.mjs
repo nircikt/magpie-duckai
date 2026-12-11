@@ -311,13 +311,13 @@ check(
   cffiTargets ? `${IMPERSONATE} ∈ {${cffiTargets}}` : "拿不到支持列表就跳过（不算失败）",
 )
 if (pythonFound) {
-  const compiled = spawnSync(pythonFound.argv[0], [...pythonFound.argv.slice(1), "-c", "import py_compile;py_compile.compile(r'bin/transport.py', doraise=True);print('ok')"], {
+  const compiled = spawnSync(pythonFound.argv[0], [...pythonFound.argv.slice(1), "-c", "import ast;ast.parse(open('bin/transport.py',encoding='utf-8').read());print('ok')"], {
     cwd: ROOT,
     timeout: 20_000,
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
   })
-  check("bin/transport.py 语法可编译", compiled.status === 0 && String(compiled.stdout).includes("ok"), compiled.status === 0 ? "" : String(compiled.stderr ?? "").slice(0, 160))
+  check("bin/transport.py 语法可解析（ast.parse，不落 __pycache__）", compiled.status === 0 && String(compiled.stdout).includes("ok"), compiled.status === 0 ? "" : String(compiled.stderr ?? "").slice(0, 160))
 }
 
 // ══════════════════════════ 汇总 ══════════════════════════
