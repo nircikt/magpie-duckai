@@ -15,8 +15,18 @@ const EMPTY_ANSWER = "（Duck.ai 上游这次没有返回文本：可能是出�
 // （"你好[PING] [DONE]"、多行 data 拼出的 "[PING]\n[DONE]"）连续段就断开，正则退化成只匹配
 // 最后一个标记 → 前面的控制标记原样进正文（实测流式 chunk 里出现字面 "[PING]\n"），
 // 且 "[DONE]" 不在帧最尾时既不剥也不终止（实测 "你好[DONE]\n[PING]" 拿不到 terminal）。
+//
+// 第十六轮：上游新增了 [WARN_CONVERSATION_LIMIT:<百分比>]（对话接近上下文上限的告警，
+// 与 [LIMIT_CONVERSATION] 的「已截断」不是一回事）。它不在已知名单里时，帧尾那段整体匹配
+// 失败 —— 连它**前面**的 [DONE] 一起漏进正文。实测（网关流式，25 轮超预算对话）：
+//   原始帧： data: [DONE][WARN_CONVERSATION_LIMIT:71]
+//   修前正文："绿松石-77[DONE][WARN_CONVERSATION_LIMIT:71]"（finish_reason=stop，terminal 也没给）
+// 所以除了把新名字登记进名单，再加一条兜底分支：**带下划线**的全大写标记一律算控制标记。
+// 要求至少一个下划线是刻意的：模型正文里最容易被写出来的形如 [DONE]/[PING]/[TODO] 的无下划线
+// 标记仍只按名单处理（"结束标记写作 [DONE]" 这种讲解不会被吃掉）。
+// 两处正则（帧尾剥离 TAIL_MARKERS / 整帧即标记的那条）必须同源。
 const TAIL_MARKERS =
-  /(?:\[(?:PING|DONE|LIMIT_CONVERSATION(?::[^\]]*)?|CHAT_TITLE(?::[^\]]*)?|FIXED_COST_WINDOW_USAGE(?::[^\]]*)?|SUMMARY_REFRESH_HINT(?::[^\]]*)?)\]\s*)+$/
+  /(?:\[(?:PING|DONE|LIMIT_CONVERSATION(?::[^\]]*)?|WARN_CONVERSATION_LIMIT(?::[^\]]*)?|CHAT_TITLE(?::[^\]]*)?|FIXED_COST_WINDOW_USAGE(?::[^\]]*)?|SUMMARY_REFRESH_HINT(?::[^\]]*)?|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?::[^\]]*)?)\]\s*)+$/
 
 function tailMarkerRun(text) {
   const match = String(text ?? "").match(TAIL_MARKERS)
@@ -82,8 +92,9 @@ export async function* frames(source) {
 // ":" 而不是 "]"），于是被当成真实数据帧续期 —— 上游只发这类标记而无正文时永不 504，
 // maxConcurrency=1 下整个 provider 被一条挂死请求堵死。同时整帧锚定（^…$）：
 // 早先只锚 ^，模型讲 SSE 协议时以字面 "[DONE] …" 开头的真帧反被当成 keepalive 而不续期。
+// 名单与兜底分支必须与上面的 TAIL_MARKERS 同源（理由见那里的第十六轮实测）。
 const KEEPALIVE_FRAME =
-  /^\s*\[(?:PING|DONE|LIMIT_CONVERSATION|CHAT_TITLE|FIXED_COST_WINDOW_USAGE|SUMMARY_REFRESH_HINT)(?::[^\]]*)?\]\s*$/
+  /^\s*\[(?:PING|DONE|LIMIT_CONVERSATION(?::[^\]]*)?|WARN_CONVERSATION_LIMIT(?::[^\]]*)?|CHAT_TITLE(?::[^\]]*)?|FIXED_COST_WINDOW_USAGE(?::[^\]]*)?|SUMMARY_REFRESH_HINT(?::[^\]]*)?|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?::[^\]]*)?)\]\s*$/
 // 取消 vs 超时的统一判据（与 src/upstream.mjs 的 cancelError 同一语义）：
 // AbortSignal.timeout 触发时 reason.name === "TimeoutError" → 504 upstream_timeout；
 // 调用方主动 abort 才是 499。skill §4：499 是用户取消，别当失败；反之超时不能被记成取消，

@@ -1,3 +1,28 @@
+# 1.1.16
+
+**第十六轮自检**（221 → 229 个离线单测，契约体检 71 项保持全绿）。这一轮不再读代码找嫌疑，而是拿真实流量当探针：21 组对抗 payload、真 worker 被杀、live 目录逐字段对比、以及「超预算长对话」和「生图包体」两条此前从未逐字节核对过的路径——后者各抓出一个我们的输出与事实不符的缺陷。
+
+- **P2：上游新标记 `[WARN_CONVERSATION_LIMIT:<百分比>]` 未登记 → 连它前面的 `[DONE]` 一起漏进正文**（`src/relay.mjs`，实测）：对话接近上下文上限时，上游把终止标记和告警标记塞进**同一帧**：
+  ```text
+  data: [DONE][WARN_CONVERSATION_LIMIT:71]
+  ```
+  而帧尾剥离只认 `PING / DONE / LIMIT_CONVERSATION / CHAT_TITLE / FIXED_COST_WINDOW_USAGE / SUMMARY_REFRESH_HINT`，未知名字让**整段**尾部匹配失败（正则锚在帧尾、连续段必须整体命中），于是 `[DONE]` 也一起留下，`terminal` 判定同时丢失（流只能等断流收尾，多等一轮 IO）。
+  - 修前实测（网关流式，25 轮超预算对话，口令「绿松石-77」）：正文 `"绿松石-77[DONE][WARN_CONVERSATION_LIMIT:71]"`，`finish_reason=stop`；非流式同一对话同样是 `"绿松石-77[DONE][WARN_CONVERSATION_LIMIT:71]"`。用户看到的是斜杠方括号噪声，而客户端拿不到「这轮该收尾了」的信号。
+  - 修复：`TAIL_MARKERS` 登记新名字，并加一条兜底分支——**带下划线的全大写标记**（`[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+`，可带 `:值`）一律算控制标记；`KEEPALIVE_FRAME` 同步同源（否则整帧告警会被当成真实数据帧给空闲看门狗续期）。要求「至少一个下划线」是刻意的：模型讲解协议时写出的 `[DONE]`/`[TODO]` 这类无下划线形态仍只按名单处理，第七/九轮实测的「正文里的 [DONE] 被吃掉」不会复发。告警语义上**不是截断**，`limitReached` 保持 false（`finish_reason` 不该变 `length`）。
+  - 修后实测（同一对话，仓库代码直连上游）：流式正文 `"绿松石-77"`，`finish_reason=stop`，泄漏标记 0；非流式同样 `"绿松石-77"`。新增 8 条离线用例（含「正文中间的同形标记不被剥」与「两处正则同源」的源码级契约）。
+- **P2：生图 `data[].size` 回的是上游帧的标称宽高（1024x1024），不是图片真实像素（1254x1254）**（`src/images.mjs`，实测）：`readImageFrame` 把帧里的 `data.width/height` 填进结果，而 `imageResponseBody` 早先写的是「帧给了宽高就跳过实测」的三元短路——于是我们自带的字节头解析（第七轮加的 `imageSizeOf`）在**有帧值**时根本不跑，标称值被当成事实发出去。
+  - 修前实测（7/7 个样本一致）：插件包体 `size: "1024x1024"`、`mime_type: "image/jpeg"`；把同一段 `b64_json` 落盘后 `PIL.Image.open()` 读出 **1254x1254 JPEG**，`imageSizeOf` 也解出 `{width:1254,height:1254,format:"jpg"}` —— 三条独立读数一致，帧里的 1024 只是模型标称画布。
+  - 修复：`imageResponseBody` 无条件实测（只解前 256KB base64，代价可忽略），**实测优先、帧值仅在解不出时兜底**；`mime_type` 同样以字节为准（帧说 png、实际 JPEG 时不再报错格式）。第七轮那条「帧值优先」的旧断言按新事实改写，并加源码级契约防止短路回潮。
+  - 修后实测：同一提示词插件包体 `size: "1254x1254"`、`mime_type: "image/jpeg"`，与 PIL 完全一致。
+- **本轮其余复审结论（无新缺陷，附数据）**：
+  - **真 worker 死亡自愈**：起 worker 后 kill 掉本进程的 python 子进程（`Stop-Process`），下一请求 **200 / 1149ms**（重新拉起 worker），后续 789ms / 921ms 正常，无挂死、无残留排队。
+  - **21 组对抗 payload**（content 数组/null/空串、多条 system、tool/function 角色、带 tools、带 response_format、max_tokens=1/999999、temperature=2.5、n=2、stop 数组、`stream:"true"` 字符串、`duckai/` 前缀与大小写/空格、未知消息字段、3 万字符单条、50 条历史）：**0 个 5xx**；四个 400 全部有准确文案（空正文「messages 里没有可发送的内容」、`stream` 非布尔是宿主侧 Go 类型错误、模型名大小写 404 并列出可用模型）。`max_tokens`/`stop`/`n` 等按 README 第 82 行「上游不支持，收到即忽略」表现（`max_tokens:1` 仍给完整答案，与文档一致）。
+  - **live 目录逐字段对比**：10 个模型的 `accessTier` / `supportedReasoningEffort` / `supportedTools` / `name` 与静态兜底表**逐字段一致**（第十五轮的 webSearch 修复已同步）。
+  - **`/status` 结构复核**：匿名账号只回 `{status:"0",secondaryStatus:"0",statusV2:0,grant:null}`，无 `fixedCostWindowUsage` → 卡片只显示「免费额度」说明行，没有编造 `used`。
+  - **上下文裁剪实测**：12 万字符单条 → 200，`prompt_tokens=4814`，尾部口令命中（`紫水晶-42`）；25 轮 10 万字符 → 200，`prompt_tokens=14118`，最新口令命中（`绿松石-77`）——裁剪丢的是中段旧轮次，最新消息与结尾口令都保住。
+  - **生图契约**：`n=2` → 400「上游每个回合只回一张图」；生图模型走 chat → 400「请走 POST /images/generations」；`response_format: "url"` / `size: "1024x1024"` → 400 单条文案（第十二轮已收敛）。
+  - **宿主行为记录（不是插件缺陷）**：网关会把 `data[].size` 归一化掉（插件包体带 `size`，经 `/v1/images/generations` 回来的 `data[0]` 只剩 `b64_json` / `mime_type` / `revised_prompt`）——插件侧值已是真实像素，客户端拿不到是宿主归一化的结果。
+
 # 1.1.15
 
 **第十五轮自检**（212 → 221 个离线单测，契约体检 71 项保持全绿）。本轮把注意力放在「上游真实字段里我们没读的那一半」：拉下 live 目录逐字段对比，发现 `reasoningEffortAccess`（思考档的权益白名单）被完全忽略，直接导致免费/匿名账号选档必失败。

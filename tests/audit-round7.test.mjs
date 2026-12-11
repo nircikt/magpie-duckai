@@ -74,7 +74,7 @@ test("imageSizeOf 解不出就返回 null，不抛异常", () => {
   assert.equal(imageSizeOf(undefined), null)
 })
 
-test("imageResponseBody：上游没给宽高时自解尺寸与 mime，给了就以上游为准", () => {
+test("imageResponseBody：上游没给宽高时自解尺寸与 mime，给了也以实测为准（第十六轮改）", () => {
   // 修前：上游图像帧不带 width/height 时 data[].size 直接缺席，客户端无从排版/校验。
   const bare = imageResponseBody({ created: 1, images: [{ base64: pngFixture(512, 768) }], prompt: "一只猫" })
   assert.equal(bare.data[0].size, "512x768")
@@ -90,7 +90,9 @@ test("imageResponseBody：上游没给宽高时自解尺寸与 mime，给了就�
     images: [{ base64: pngFixture(512, 768), width: 999, height: 888, format: "png" }],
     prompt: "x",
   })
-  assert.equal(told.data[0].size, "999x888", "上游给了宽高就以上游为准，不用自解值覆盖")
+  // 第十六轮实测：上游帧的 width/height 是标称值（7/7 样本 1024x1024，真实像素 1254x1254），
+  // 所以帧值不再覆盖实测值 —— 早先这里断言的是 "999x888"（以帧为准），会把标称值当事实发出去。
+  assert.equal(told.data[0].size, "512x768", "尺寸以字节头实测为准，帧里的标称值不能覆盖")
 
   // usage 一律不编造：生图回包里没有 token 用量就不给这个键（修前审计担心的「填 0」不存在，这里钉死）
   assert.equal("usage" in bare, false)

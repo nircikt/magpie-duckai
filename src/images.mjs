@@ -20,14 +20,14 @@ export function readImageRequest(body) {
     throw new ApiError("上游每个回合只回一张图；需要多张请发多次请求", { status: 400, code: CODES.invalidRequest })
   }
 
-  // size：上游只接受「不给尺寸」，回包 data[].size 是上游实际尺寸。
+  // size：上游只接受「不给尺寸」，回包 data[].size 由我们按字节头实测真实像素（见 imageResponseBody）。
   // 早先这里挂着一个 4 元素白名单 SIZES + 两条各自可达的 400：写 "1024x1024" 先过白名单、
   // 再撞第二条，两条文案还互相矛盾（"只接受 auto" vs "请省略 size 或用 auto"），
   // 白名单本身永远不可能放行任何非 auto 值 —— 纯装饰。合成一条判据。
   const size = body?.size === undefined || body?.size === null ? "auto" : String(body.size).trim().toLowerCase()
   if (size !== "auto") {
     throw new ApiError(
-      `上游不接受尺寸参数（收到 size=${size}）：请省略 size 或写 auto，回包 data[].size 会是上游实际尺寸`,
+      `上游不接受尺寸参数（收到 size=${size}）：请省略 size 或写 auto，回包 data[].size 是实测真实像素`,
       { status: 400, code: CODES.invalidRequest },
     )
   }
@@ -45,8 +45,9 @@ export function imageHistoryOf(prompt) {
   return [{ role: "user", content: [{ type: "text", text: String(prompt) }] }]
 }
 
-// 上游的图像帧不总带 width/height（readImageFrame 只在帧里给了才填）。修前这种情况下
-// data[].size 直接缺席，客户端拿不到尺寸就没法排版/校验。这里自己从 base64 头解出真实尺寸：
+// 从 base64 头解出**真实像素**。上游图像帧不总带 width/height（第七轮：那时 data[].size 直接
+// 缺席，客户端无从排版），而带的时候给的是**标称值**（第十六轮实测 7/7 帧写 1024x1024，JPEG 真实
+// 像素 1254x1254，PIL 复核一致）—— 所以回包尺寸一律以这里解析出的实测值为准，帧值只在解不出时兜底。
 // 只读前 256KB base64（头部信息全在最前面），解不出就返回 null，绝不影响图像本身。
 export function imageSizeOf(base64) {
   try {
@@ -116,11 +117,15 @@ export function imageSizeOf(base64) {
 export function imageResponseBody({ created, images, prompt }) {
   const data = images.map((image) => {
     const entry = { b64_json: image.base64 }
-    const measured = image.width && image.height ? null : imageSizeOf(image.base64)
-    const format = String(image.format || measured?.format || "").toLowerCase()
+    // 尺寸一律以**字节头实测**为准。第十六轮实测：上游帧里的 data.width/height 是标称值
+    // （7/7 样本都写 1024x1024，JPEG 真实像素 1254x1254，PIL 复核一致）。早先「帧给了宽高就跳过
+    // 实测」的三元短路会把标称值原样当成事实发给客户端。
+    // imageSizeOf 只解前 256KB base64（头部信息在最前面），代价可忽略；解不出才退回帧值。
+    const measured = imageSizeOf(image.base64)
+    const format = String(measured?.format || image.format || "").toLowerCase()
     if (format) entry.mime_type = format === "jpg" ? "image/jpeg" : `image/${format}`
-    const width = image.width || measured?.width
-    const height = image.height || measured?.height
+    const width = measured?.width || image.width
+    const height = measured?.height || image.height
     if (width && height) entry.size = `${width}x${height}`
     if (image.title || prompt) entry.revised_prompt = image.title || prompt
     return entry
