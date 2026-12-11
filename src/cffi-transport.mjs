@@ -235,7 +235,7 @@ class Worker {
       throw new ApiError(
         `无法启动 curl_cffi 传输进程（${this.argv[0]}）：解释器不存在、不可执行或已被卸载。` +
           "请安装 python3 并执行 pip install curl_cffi（或用插件选项 python / 环境变量 DUCKAI_PYTHON 指定解释器路径）。",
-        { status: 503, code: CODES.upstreamUnavailable },
+        { status: 502, code: CODES.upstreamError, retryHint: "client-rejected" },
       )
     }
     // kill() 时正在提交的异步写会在 stdin 上派发 EOF/ECONNRESET；不挂监听就冒泡成 uncaughtException 崩宿主。
@@ -612,9 +612,16 @@ const workers = new Map() // proxyKey -> Worker
 export async function cffiFetch({ url, method = "POST", headers, body, timeoutMs = 180_000, impersonate = IMPERSONATE, proxy, signal } = {}) {
   const argv = await resolvePython()
   if (!argv) {
-    throw new Error(
+    // BUG #258：早先是裸 Error（无 status）→ errorResponseOf 回落 index.mjs 的 503
+    // upstream_unavailable，宿主网关把它当「上游临时故障」指数退避重试（实测 again
+    // 1000→2000→4000→8000→16000，白烧 ~31s），而解释器缺失是确定性本地配置错误，
+    // 且 PYTHON_MISS_TTL_MS=30s 负缓存窗口内每次重试都必然同样失败。
+    // 502 + client-rejected：网关只对 503 退避（同日 502 共 21 次、again 全空），
+    // 语义也更准 —— 不是上游不可用，是本机环境不满足，装好 python 立刻就好。
+    throw new ApiError(
       "找不到可用的 python 解释器：duck.ai 的对话通道需要 Chrome 指纹传输，" +
         "请安装 python3 并执行 pip install curl_cffi（或设置 DUCKAI_PYTHON 指向解释器）。",
+      { status: 502, code: CODES.upstreamError, retryHint: "client-rejected" },
     )
   }
   const effProxy = proxy || effectiveProxy()

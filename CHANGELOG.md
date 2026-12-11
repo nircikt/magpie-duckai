@@ -1,15 +1,27 @@
+# 1.1.24
+
+**第二十三轮自检**（279 → 283 个离线单测）。这一轮把「插件自己的环境问题」和「上游的临时故障」分开——前者重试一万次也不会好，却被当成后者反复重试。
+
+- **BUG #258：本地依赖缺失被归成 503，宿主网关指数退避白烧 ~31 秒**（`src/cffi-transport.mjs`，实测）。python 解释器或 curl_cffi 缺失时，插件回 `503 upstream_unavailable`。宿主网关对 503 一律按「上游临时故障」重试，实测同一请求连发 7 次：`again=1000 → 2000 → 2000 → 4000 → 8000 → 16000`，累计约 31 秒，而 `PYTHON_MISS_TTL_MS=30s` 的负缓存窗口内**每一次重试都必然同样失败**。这是确定性的本地配置错误，不是上游抖动。
+  - 修前实测（`tests/audit-round23.test.mjs`，注入不存在的解释器路径）：`error.status=503`、`retryHint` 为空、`errorResponseOf(error).status=503`。线上同形证据（`routing/2026-12-11.jsonl`，20:54:04–20:54:43）：7 条 503「找不到可用的 python 解释器」带 `again` 指数退避。
+  - 根因两处：① `ensureProc()` 的 spawn 失败分支显式写 `{status:503, code:upstreamUnavailable}`；② `cffiFetch()` 在 `resolvePython()` 返回空时抛**裸 Error**（无 status），被 `errorResponseOf` 回落到 `index.mjs` 的 503 兜底。
+  - 修复：两处统一为 `502 + CODES.upstreamError + retryHint:"client-rejected"`。选 502 的依据是实测的网关行为——同日 duckai 的 502 共 21 次、`again` 全空，而 503 共 12 次、11 次带 `again`：**网关只对 503 退避**。语义也更准确：不是上游不可用，而是本机环境不满足，装好 python 立刻恢复。报错文案一字未改（仍是「请安装 python3 并执行 pip install curl_cffi」），`invalidatePython()` 的负缓存失效判据按 message 匹配，不受影响。
+  - 修后实测：`error.status=502`、`retryHint="client-rejected"`、响应无 `retry-after` 头、`retryAfterOf=0`；新增 4 条离线回归，全量 `tests 283 / pass 283 / fail 0`，`check 71/71`。
+  - 复发检测：`node --test tests/audit-round23.test.mjs`；`Select-String ~/.config/magpie/routing/*.jsonl -Pattern '找不到可用的 python.*"again"'` 应无输出。
+- **编码卫生**：`check.mjs` 的「全仓 0 处 U+FFFD」项抓出 1.1.23 的 CHANGELOG 与本批改动里共 3 处替换字符（中文写入被截断），已全部修正。这一项此前从未红过，正好证明它有用。
+
 # 1.1.23
 
 **第二十二轮自检·交付门禁补完**。1.1.22 的代码修复是对的，但发布动作本身漏了两道门禁——这一版把它们补齐，并把「发布前必须跑 check」这件事变成 CI 能挡住的事。
 
 - **`npm run check` 在 1.1.22 的 HEAD 上是红的**（实测 `70/71 项通过（1 项失败）`，exit 1）：`scripts/check.mjs` 有一项断言 CHANGELOG 里存在 `# <package.version>` 段落，而 1.1.22 只改了 `package.json` 与 README，CHANGELOG 顶部仍是 `# 1.1.21`。也就是说 1.1.22 的代码没问题，但它的**发布自检没跑**——`node --check`（语法）不等于 `npm run check`（契约体检）。本版补上 1.1.22 的完整变更记录（BUG #257 的三处降级点、修前/修后实测数据、复发检测命令），实测 `71/71 项通过（0 项失败）`。
-- **CI 从单系统���到三系统矩阵**（`.github/workflows/ci.yml`）：此前 `runs-on: ubuntu-latest`，矩阵只有 node 20/22/24。本插件的主要用户环境是 Windows，而 Windows 的路径分隔符、`DUCKAI_PYTHON` 解释器探测、python worker 启动路径**完全没有门禁覆盖**。现在 `os × node` 双��阵（ubuntu / windows / macos × 20 / 22 / 24 = 9 组），并统一 `defaults.run.shell: bash`——windows runner 默认 pwsh，`npm pack --dry-run --json > tarball.json` 会被写成 UTF-16LE，后面 `JSON.parse` 必炸；`pip` 也改成 `python -m pip` 以免命中 PATH 上的存根。本机（Windows）实测 279/279 单测 + 71/71 体检全绿，证明 windows 分支可行。
+- **CI 从单系统扩到三系统矩阵**（`.github/workflows/ci.yml`）：此前 `runs-on: ubuntu-latest`，矩阵只有 node 20/22/24。本插件的主要用户环境是 Windows，而 Windows 的路径分隔符、`DUCKAI_PYTHON` 解释器探测、python worker 启动路径**完全没有门禁覆盖**。现在 `os × node` 双矩阵（ubuntu / windows / macos × 20 / 22 / 24 = 9 组），并统一 `defaults.run.shell: bash`——windows runner 默认 pwsh，`npm pack --dry-run --json > tarball.json` 会被写成 UTF-16LE，后面 `JSON.parse` 必炸；`pip` 也改成 `python -m pip` 以免命中 PATH 上的存根。本机（Windows）实测 279/279 单测 + 71/71 体检全绿，证明 windows 分支可行。
 
 # 1.1.22
 
 **第二十二轮自检**（271 → 279 个离线单测）。这一轮盯「用户点停止之后发生了什么」，抓出一条让取消被当成上游故障、进而触发网关无效重试的分类缺陷。
 
-- **BUG #257：取消 / 超时被逐级降级成 503，网关按 failRate 重试已取消的请求**（`src/challenge.mjs` + `src/upstream.mjs`，实测）。用户点停止后，插件回的是「连不上上游：请求已被取消」+ 503，网关据此认为上游故障，�� `again:1000/2000` 又发两轮——白烧匿名额度、白占一条 `maxConcurrency=1` 的出口。根因是三处连续降级：
+- **BUG #257：取消 / 超时被逐级降级成 503，网关按 failRate 重试已取消的请求**（`src/challenge.mjs` + `src/upstream.mjs`，实测）。用户点停止后，插件回的是「连不上上游：请求已被取消」+ 503，网关据此认为上游故障，按 `again:1000/2000` 又发两轮——白烧匿名额度、白占一条 `maxConcurrency=1` 的出口。根因是三处连续降级：
   1. `ChallengeManager._fetchWithTimeout()` 用 `{ ...init, signal: controller.signal }` **覆盖**调用方 signal，宿主的取消传不到传输层；
   2. 同一个 catch 把任何错误（含传输层已分类的 `ApiError(499/504)`）一律包成 `ChallengeError(type:"network_error")`，状态码丢失；
   3. `challengeLeaseError()` 的 `network_error` 分支与 `sendChat()` 的 catch 都把它们统一映射成 `503 upstream_unavailable`。

@@ -97,7 +97,10 @@ test("解释器不可执行时给清晰报错（修前是 write EPIPE，且探�
     const message = String(error?.message ?? error)
     assert.match(message, /无法启动 curl_cffi 传输进程|找不到可用的 python/, `实收：${message}`)
     assert.doesNotMatch(message, /EPIPE|Cannot read properties of null/, `实收：${message}`)
-    assert.equal(error?.status, 503)
+    // 第二十三轮（BUG #258）：503 → 502 client-rejected。503 会被宿主网关当上游临时故障
+    // 指数退避重试（实测白烧 ~31s），而解释器缺失是确定性本地配置错误，必须 fail-fast。
+    assert.equal(error?.status, 502)
+    assert.equal(error?.retryHint, "client-rejected")
   } finally {
     try {
       worker.close()
@@ -111,7 +114,7 @@ test("真实 spawn 起不来时 ensureProc 同步抛错（不把 EPIPE 留给调
   const worker = new transport.__testables.Worker(["C:/definitely/not/python.exe"], "probe2")
   assert.throws(
     () => worker.ensureProc(),
-    (error) => error.status === 503 && /无法启动 curl_cffi 传输进程/.test(error.message) && /pip install curl_cffi/.test(error.message),
+    (error) => error.status === 502 && error.retryHint === "client-rejected" && /无法启动 curl_cffi 传输进程/.test(error.message) && /pip install curl_cffi/.test(error.message),
   )
   // 注入的假进程没有 pid 字段，不能被误判成「起不来」（单元测试全靠它）
   const fakeSpawn = () => {
