@@ -1,3 +1,16 @@
+# 1.1.26
+
+**第二十五轮全面自检**（300 → 302 个离线单测）。重点复核 1.1.25 七项新代码的边界与并发正确性，活体四组探针全过，另加固一处看门狗防御缺口。
+
+- **活体复核（1.1.25 装好后实测）**：
+  - 并行流式 + 取消隔离：A 流 800ms 取消（AbortError），B 流完整收完（200 / 5 帧 / 含 B / usage / [DONE]，4380ms）——池内 kill 一个 worker 不影响另一个 ✓
+  - 生图回归（relay.mjs 改动后）：`/images/generations` gpt-image-2-5 → 200，真实图像 ~44.6KB，10406ms ✓（size 参数被正确 400 拒绝，属设计行为）
+  - A1 快连发：3 条顺序非流式全 200（2987/1069/1456ms），无 429 ✓
+  - 混合并行：坏模型 404 + 好模型 200 同时返回 ✓
+- **B7 加固：看门狗强制回收后迟到 commit 必须 no-op**（`src/challenge.mjs`）。1.1.25 的看门狗超时强制放行并丢弃缓冲挑战，但漏 release 的持有者若随后迟到 `commit()`，仍会把那条已死请求的滚动挑战写进 `_pending`，污染新持有者刚取到的挑战链。现在 `watchdogFired` 标记后 commit 直接返回；正常路径 commit 恒在 release 之前（upstream.mjs），不受影响。新增 `tests/audit-round25.test.mjs` 2 条回归（正常 commit 存储 / 迟到 commit 不写入不计数、新持有者 commit 仍有效）。
+- 静态复核确认无新 bug：lease 全路径释放（ok/非流式错误/可重试/传输异常四路均 release）；`takeChatGap` 串行锁 + `markChatSent` 发送时刻打点在并发下正确；`pickWorker` 单线程无竞态、closed 剔除 / dead 原地 respawn 语义正确；`denestMessage` 只剥 message/detail/reason 键不吃合法正文。
+- 验证：`tests 302/302`、`check 71/71`；网关非流式/流式/错误模型/生图全绿。
+
 # 1.1.25
 
 **第二十四轮：审计清单「全修」批次**（283 → 300 个离线单测，新增 `tests/audit-round24.test.mjs` 17 条）。七项一次落地，每项独立可回滚。

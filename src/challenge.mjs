@@ -415,11 +415,13 @@ export class ChallengeManager {
       const source = this._lastSolveSource;
       this._solved = null; // consumed by this request
       let released = false;
+      let watchdogFired = false;
       // 看门狗：漏 release 的持有者最多堵 leaseWatchdogMs，之后强制放行并丢弃缓冲挑战。
       // 触发时仍持锁（release 尚未调用），同步清状态再 release() 不会与下一个持有者竞态。
       const watchdog = setTimeout(() => {
         if (released) return;
         released = true;
+        watchdogFired = true;
         this._stats.leaseWatchdogFires += 1;
         this._stats.lastError = 'lease-watchdog';
         this._solved = null;
@@ -435,7 +437,13 @@ export class ChallengeManager {
         header,
         source,
         /** @param {Headers} responseHeaders */
-        commit: (responseHeaders) => this._commitLocked(responseHeaders),
+        // 看门狗已强制回收 lease 后，迟到 commit 必须 no-op：那条请求的滚动挑战属于
+        // 已被丢弃的旧链，写进 _pending 会污染新持有者刚取到的挑战（第二十五轮加固）。
+        // 正常路径 commit 恒在 release 之前（upstream.mjs），不受影响。
+        commit: (responseHeaders) => {
+          if (watchdogFired) return;
+          this._commitLocked(responseHeaders);
+        },
         release: () => {
           if (released) return;
           released = true;
