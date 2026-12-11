@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto"
 
 import {
+  CATALOGUE_TIMEOUT_MS,
   CHAT_PATH,
   CHAT_TIMEOUT_MS,
   MINIMUM_GAP_MS,
@@ -400,7 +401,8 @@ export async function listCatalogue({ statusBase = "https://duck.ai", fetchImpl 
   try {
     response = await plainFetch(`${String(statusBase).replace(/\/+$/, "")}${MODELS_PATH}`, {
       headers: CATALOGUE_HEADERS,
-      signal: withTimeout(signal, 6_000),
+      // 与 transport 侧超时同源：早先这里硬写 6_000，改 context 的预算时两处会漂移（第十二轮）。
+      signal: withTimeout(signal, CATALOGUE_TIMEOUT_MS),
     })
   } catch (error) {
     throw new ApiError(`读取模型目录失败：${String(error?.message ?? error).slice(0, 160)}`, {

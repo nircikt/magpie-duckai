@@ -1,3 +1,14 @@
+# 1.1.12
+
+**第十二轮自检**（202 → 206 个离线单测，契约体检 71 项保持全绿）。本轮从「线上实证」入手：拿 `magpie provider refresh duckai` 当探针，直接把「插件取不到厂商模型列表」这条软失败钉成了硬 bug，并为这一类「用了没导入的常量」补了一台静态扫描器。
+
+- **`listCatalogue` 引用未导入的 `CATALOGUE_TIMEOUT_MS` → 模型目录永远拿不到真货**（upstream.mjs，P1，线上实证）：第十轮给目录/状态/续期三通道加 `plainFetchFor(fetchImpl, timeoutMs)` 时，`listCatalogue` 传的 `CATALOGUE_TIMEOUT_MS` 只存在于 `context.mjs` 的导出里，upstream.mjs 的 import 列表忘了它——于是**每一次**调用都在函数第一行炸 `ReferenceError`（不是 catch 里的边角路径，是入口第一行），异常被 `refreshCatalogue` 吞成「目录拉取失败」→ 退回静态表 + `FELL_BACK` 标记：模型目录永久停留在硬编码的 10 条，上游新增/改名/改档位一律看不到，`refresh-models` 卡片动作和 `magpie provider refresh <id>` 一起报失败。
+  - 修前实测（探针直调 `listCatalogue`，带代理出口）：`listCatalogue(20s) 失败 1ms | ReferenceError status=- | CATALOGUE_TIMEOUT_MS is not defined`；同进程 `magpie provider refresh duckai` 输出 `magpie: Duck.ai couldn't list its models: the plugin couldn't get its vendor's list`。
+  - 修后实测（同一探针）：`listCatalogue(20s) OK 1262ms | 模型数=10`、`listCatalogue(6s) OK 865ms | 模型数=10`；插件自身 `models()` 返回 `models() 1235ms | 条目=7 | 兜底标记=无`（匿名通道 6 个免费模型 + 1 个生图模型，`FELL_BACK` 消失）。
+  - 顺带把 `withTimeout(signal, 6_000)` 改成 `CATALOGUE_TIMEOUT_MS`，两处预算同源，避免下一次改常量时又漂移。
+  - 为什么 202 个单测没抓到：第十轮的用例只断言「目录拉取失败要回退静态表」——`ReferenceError` 被吞掉后回退照样发生，用例全绿；没有任何用例走过**成功路径**。本轮补上成功路径用例（假 fetch 返回目录 → 必须解析出正文、必须带 `x-vqd-accept`、必须带预算 signal）。
+- **新增静态守卫：全大写常量「用了没声明」扫描**（`tests/audit-round12.test.mjs`，护栏）：这类 bug 的共同形状是「某个文件引用了项目里存在的常量名，但本文件既没声明也没导入」，运行时只在被调用的那一刻炸、而且多半被 catch 吞成软失败，靠人工通读很难发现。扫描器用状态机剥掉注释/字符串/模板/正则字面量（正则 vs 除号的经典判定），再核对每个 `ALL_CAPS_WITH_UNDERSCORE` 记号是否在本文件声明、导入或作为对象键出现；自带一条「扫描器自测」用例（能抓 `MISSING_CONST_MS`、不误报正则里的 `LIMIT_CONVERSATION`/字符串里的词），对当前仓库输出 `0 处`。把导入删掉复测：两条用例同时失败，并精确点出 `src\upstream.mjs:398 CATALOGUE_TIMEOUT_MS` / `:404 CATALOGUE_TIMEOUT_MS`。
+
 # 1.1.11
 
 **第十一轮自检**（195 → 202 个离线单测，契约体检 71 项保持全绿）。本轮把此前只抽读的 `src/history.mjs`、`src/models.mjs`、`src/usage.mjs`、`src/context.mjs`、`src/checkin.mjs`、`src/auth.mjs`、`index.mjs`（cards/loader 全段）、`src/relay.mjs`（帧解析与流式出口）逐行审完，并用探针实测解释器缺失、重复 id 目录、n 校验三条路径，共 6 项修复：
