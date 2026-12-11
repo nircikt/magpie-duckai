@@ -1,3 +1,12 @@
+# 1.1.21
+
+**第二十一轮自检**（267 → 271 个离线单测，契约体检 71 项保持全绿）。这一轮盯挑战求解状态机，抓出一个让过期滚动挑战永远无法退避重取的时钟缺陷。
+
+- **P2：求解失败回填 `_pending` 时把 `_pendingAt` 重置成 `Date.now()`，过期挑战永远触发不了 stalePendingDropped**（`src/challenge.mjs`，实测）：`_ensureSolvedLocked` 在 `_solveLocked` 抛错时会把滚动挑战回填（`this._pending = pending`）以免丢链，但回填时写的是 `this._pendingAt = Date.now()`，等于每次求解失败都把 `pendingTtlMs`（默认 120s）倒计时重新开始。一个早已过期的滚动挑战被反复求解失败后，`Date.now() - _pendingAt > pendingTtlMs` 恒不成立 → 永远走不到「丢弃过期挑战、重取 /status」分支，后续请求持续拿旧挑战撞 418 ERR_CHALLENGE。这与 `_commitLocked` 对同一挑战「保留原始时间戳」的设计自相矛盾。
+  - 修前实测（离线注入失败求解器，r21-probe3）：`_pendingAt` 设为 5s 前，`acquire` 求解失败后 `_pendingAt` 被重置到当前（delta=+5000ms）；连续 3 次失败 `stalePendingDropped=0`（过期丢弃永不触发）。
+  - 修复：回填前捕获原始接收时刻 `const pendingAt = this._pendingAt`，失败时 `this._pendingAt = pendingAt`（保留原值）。只有真正换到新挑战（`_commitLocked`/`_fetchStatusChallengeLocked`/`noteChallengeFromHeader`）才刷新时钟。
+  - 修后实测（r21-probe4）：求解失败后 `_pendingAt` delta=0ms（保留原值）；把 `_pendingAt` 设为 70s 前（超 60s TTL）→ `stalePendingDropped=1`，过期挑战被丢弃、下次重取 /status。
+
 # 1.1.20
 
 **第二十轮自检**（261 → 267 个离线单测，契约体检 71 项保持全绿）。这一轮把第十九轮的思考轨修复往流式/非流式一致性上收口，抓出一个两路结论相反、且文案误导用户的缺陷。

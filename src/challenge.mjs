@@ -849,6 +849,7 @@ export class ChallengeManager {
       source = 'status';
     }
     const pending = this._pending;
+    const pendingAt = this._pendingAt;
     // 求解失败不能丢滚动链：早先在 await 之前就清空 _pending，_solveLocked 超时/异常
     // （jsdom 求解确实可能挂）会让下一次 acquire 强制重取 /status —— 文件头注释写明
     // 「每个请求都重取 /status 会让上游每隔一个请求 418 ERR_CHALLENGE」。init() 的失败
@@ -860,7 +861,11 @@ export class ChallengeManager {
       value = await this._solveLocked(pending);
     } catch (error) {
       this._pending = pending;
-      this._pendingAt = Date.now();
+      // BUG #255：回填时保留原始接收时刻。早先这里写 Date.now()，等于每次求解失败都把
+      // pendingTtlMs 倒计时重新开始 —— 一个已经过期的滚动挑战被反复求解失败后会永远
+      // 无法通过 stalePendingDropped 分支退避重取 /status，后续请求持续用旧挑战撞 418。
+      // 只有真正换到新挑战（_commitLocked / _fetchStatusChallengeLocked / noteChallenge）才刷新时钟。
+      this._pendingAt = pendingAt;
       throw error;
     }
     this._solved = { value, at: Date.now() };
