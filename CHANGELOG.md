@@ -98,6 +98,9 @@ adopt 空目录 = false
 - `publish.yml`：`npm install` → `pnpm install --frozen-lockfile`（修前 CI 自己解依赖，装出来的树与本机不是同一棵）、
   加契约体检、加 tag/`package.json`/CHANGELOG 三方一致校验、加 tarball 白/黑名单核对、
   `npm publish --access public --provenance`（`id-token: write` 已在 permissions 里）。
+  体检里 `bin/transport.py` 的语法检查从 `py_compile` 改成 `ast.parse`：功能相同，
+  但 `py_compile` 每次运行都在仓库里落一个 `bin/__pycache__/`（1.1.6 那次就是被它脏了 `git add -A`），
+  `ast.parse` 纯解析零落盘。
 
 ## README 事实纠正
 
