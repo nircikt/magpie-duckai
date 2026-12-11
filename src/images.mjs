@@ -21,7 +21,7 @@ export function readImageRequest(body) {
   const size = body?.size === undefined || body?.size === null ? "auto" : String(body.size).trim().toLowerCase()
   if (size !== "auto") {
     throw new ApiError(
-      `Duck.ai 上游不接受尺寸参数（收到 size=${size}）：请省略 size 或写 auto，回包 data[].size 会是上游实际尺寸`,
+      `上游不接受尺寸参数（收到 size=${size}）：请省略 size 或写 auto，回包 data[].size 会是上游实际尺寸`,
       { status: 400, code: CODES.invalidRequest },
     )
   }

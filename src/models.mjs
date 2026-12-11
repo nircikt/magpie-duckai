@@ -15,6 +15,10 @@ import {
 
 let catalogue = null // { at, models }
 let catalogueFailureAt = 0 // 最近一次目录刷新失败的时间（失败 TTL 30s）
+// 目录世代：dispose（resetCatalogue）时 +1。老实例在 dispose 前发起的 refreshCatalogue
+// 在 dispose 之后才落地时，若仍 adoptCatalogue，会把「旧目录 + 新时间戳」写回模块级缓存，
+// 新实例误判「目录还新鲜」而跳过首次刷新（与 upstream.mjs challengeGeneration 同型竞态）。
+let catalogueGeneration = 0
 
 // 动态目录失败标记：宿主据此知道这是兜底而非真实目录（局部成功不标）。
 export const FELL_BACK = Symbol.for("magpie.fellBack")
@@ -86,7 +90,9 @@ export function staticTable({ paidIds = [] } = {}) {
 // 把上游目录折成内部定义；上游的 accessTier 含 "free" 即匿名可用。
 // 同 id 重复出现时统一「后写覆盖」：修前 modelTable（对象赋值，后者胜）与
 // definitionFor（find，前者胜）会给出两条不同的定义 —— 表现为「模型列表里有、对话 404」。
-export function adoptCatalogue(payload, { now = Date.now() } = {}) {
+export function adoptCatalogue(payload, { now = Date.now(), generation } = {}) {
+  // 世代不一致 = 期间发生过 dispose：这份目录属于已下线的实例，丢弃（成功/失败都不记）。
+  if (Number.isFinite(generation) && generation !== catalogueGeneration) return false
   const list = Array.isArray(payload?.models) ? payload.models : []
   const byId = new Map()
   for (const entry of list) {
@@ -218,4 +224,10 @@ export function clampEffort(def, requested) {
 export function resetCatalogue() {
   catalogue = null
   catalogueFailureAt = 0
+  catalogueGeneration++
+}
+
+// 当前目录世代（refreshCatalogue 开局抓取、落地前比对）。
+export function catalogueGenerationNow() {
+  return catalogueGeneration
 }

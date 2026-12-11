@@ -95,6 +95,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
           import("./src/upstream.mjs"),
           import("./src/models.mjs"),
         ])
+        const generation = models.catalogueGenerationNow()
         const payload = await listCatalogue({
           statusBase: chatBase,
           fetchImpl,
@@ -103,13 +104,18 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
           // 后续所有刷新都被 `if (catalogueInFlight) return` 跳过。给它自己的截止信号。
           signal: AbortSignal.timeout(CATALOGUE_TIMEOUT_MS),
         })
+        // dispose 竞态：请求在途时宿主可能 off/on 掉插件（resetCatalogue 把世代 +1）。
+        // 老实例的结果落在世代变化之后就必须整份丢弃 —— adoptCatalogue 把「旧目录+新时间戳」
+        // 写回模块缓存、markCatalogueFailure 把失败退避也记上，都会污染新实例的首次刷新。
+        if (models.catalogueGenerationNow() !== generation) return false
         const adopted = models.adoptCatalogue(payload)
         // HTTP 200 但目录空/不可解析时 adoptCatalogue 返回 false：修前这里直接 return false，
         // 失败时间戳没记 → catalogueStale 立刻又是 true，于是每次 provider.models() 都重打一遍
         // /models，每遍最坏等满 CATALOGUE_TIMEOUT_MS（和 catch 分支一样该吃 30s 退避）。
         return adopted ? true : models.markCatalogueFailure()
       } catch {
-        const { markCatalogueFailure } = await import("./src/models.mjs")
+        const { markCatalogueFailure, catalogueGenerationNow } = await import("./src/models.mjs")
+        if (catalogueGenerationNow() !== generation) return false
         return markCatalogueFailure()
       } finally {
         catalogueInFlight = null
@@ -160,10 +166,15 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
         fetchImpl,
         signal,
       }).catch((error) => ({ ok: false, status: 503, message: String(error?.message ?? error) }))
-      statusCache.set(key, { at: Date.now(), status })
-      // 多账号 + 反复换代理时别把缓存撑大：只留最近 32 条。
-      if (statusCache.size > 32) {
-        for (const stale of [...statusCache.keys()].slice(0, statusCache.size - 32)) statusCache.delete(stale)
+      // 调用方取消（signal 已 abort）不算真实失败：额度卡片关掉、签到面板换页都会 abort。
+      // 早先取消照样写 statusCache（失败 TTL 5s），期间同 key 的其他 caller（signal 完好）
+      // 拿到同一份假失败 → 卡片显示「读取失败」5 秒，还多打一次上游（第八轮修复）。
+      if (!signal?.aborted) {
+        statusCache.set(key, { at: Date.now(), status })
+        // 多账号 + 反复换代理时别把缓存撑大：只留最近 32 条。
+        if (statusCache.size > 32) {
+          for (const stale of [...statusCache.keys()].slice(0, statusCache.size - 32)) statusCache.delete(stale)
+        }
       }
       return status
     })().finally(() => statusInflight.delete(key))
@@ -364,7 +375,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
       return errorResponse(
         404,
         CODES.modelNotFound,
-        `Duck.ai 不提供这个生图模型：${wantedImageModel}。可用：${IMAGE_MODEL_ID}（model 可省略）`,
+        `不提供这个生图模型：${wantedImageModel}。可用：${IMAGE_MODEL_ID}（model 可省略）`,
       )
     }
     if (signal?.aborted) return errorResponse(499, CODES.invalidRequest, "请求已被取消")

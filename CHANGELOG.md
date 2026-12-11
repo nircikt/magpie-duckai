@@ -1,3 +1,13 @@
+# 1.1.8
+
+**第八轮自检**（172 → 178 个离线单测，契约体检 71 项保持全绿）发现的 6 项修复：
+
+- **双 `Duck.ai:` 前缀清零**：上一轮只修了 chat 未知模型 404 一处，实测网关回包 `Duck.ai: Duck.ai 不提供这个模型：…` —— 宿主会给 provider 错误再拼一层前缀，插件文案自己带 `Duck.ai` 开头就必然双前缀。本轮清掉全部 9 处出口：`classifyUpstream` 的 418 两种成因、ERR_MODEL 404、ERR_COUNTRY、5xx、无法归类兜底（errors.mjs），挑战端点 401/403 与连不上挑战端点/上游（upstream.mjs），生图 404（index.mjs），生图 size 400（images.mjs）。
+- **404 空体状态自重复**：`classifyUpstream(404, "")` 实测回 `上游返回 HTTP 404：HTTP 404`（detail 兜底值就是 `HTTP ${status}`，模板又写死一遍；宿主还要追加 `(HTTP 404, model_not_found)` 尾巴 → 状态出现三遍）。400/413、5xx、兜底 502 四个分支同型修复：body 无可读信息时只说一遍状态。
+- **错误信封补 `param: null`**：非流式 `errorResponse` 与流式 `errorFrame` 的 error 对象都补上 OpenAI 约定的 `param` 字段；直连 /v1 的严格 SDK 按字段集解析时不再走「未知形状」分支。
+- **额度卡片取消不污染缓存**：`cachedStatus` 早先把「调用方取消」（额度卡片关掉、签到面板换页 abort）当真实失败写进 statusCache（失败 TTL 5s），期间同账号 signal 完好的 caller 拿到同一份假失败还多打一次上游；现在 `signal.aborted` 时不写缓存。
+- **dispose 与在途目录刷新的世代竞态**：off/on 重构插件时（`resetCatalogue`），老实例在途的 `refreshCatalogue` 落地后会把「旧目录 + 新时间戳」写回模块级缓存（或把失败退避记上），新实例误判「目录还新鲜」跳过首次刷新。给目录加世代计数（与 upstream 挑战链的 challengeGeneration 同型），世代不匹配的落地整份丢弃。
+- **第八轮回归测试**（tests/audit-round8.test.mjs，6 条）：信封 param、双前缀清零、状态去重、429 Retry-After / signIn 头 / asApiError 透传、adoptCatalogue 世代守卫、cardActions 门禁（=== true 才给 3 个动作）。
 # 1.1.7
 
 第六轮自检批次 C 的第二部分：**契约体检从 5 项扩到 71 项**、**订阅过期闸**、**生图尺寸实测**、**付费档显式 free:false**、**CI 从「只跑单测」扩到「跑体检 + 核包」**。回归 **164 → 172**，`npm run check` **5/5 → 71/71**。

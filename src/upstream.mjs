@@ -70,12 +70,13 @@ function challengeLeaseError(error, signal) {
   if (status === 429 || status === 418) return apiErrorFromUpstream(status, body)
   if (status === 401 || status === 403) {
     return new ApiError(
-      `Duck.ai 挑战端点拒绝了请求（HTTP ${status}）：${String(body || error?.message || "").slice(0, 160)}`,
+      // 宿主会再拼一层 "Duck.ai: " 前缀，插件文案不带自己的前缀（第八轮）。
+      `挑战端点拒绝了请求（HTTP ${status}）：${String(body || error?.message || "").slice(0, 160)}`,
       { status: 502, code: CODES.challengeFailed, signIn: "kept" },
     )
   }
   if (status >= 400) return apiErrorFromUpstream(status, body)
-  return new ApiError(`连不上 Duck.ai 挑战端点：${String(error?.message ?? error).slice(0, 160)}`, {
+  return new ApiError(`连不上挑战端点：${String(error?.message ?? error).slice(0, 160)}`, {
     status: 503,
     code: CODES.upstreamUnavailable,
     signIn: "kept",
@@ -279,7 +280,7 @@ export async function openChatStream({
     } catch (error) {
       lease.release()
       if (signal?.aborted) throw cancelError(signal)
-      throw new ApiError(`连不上 Duck.ai 上游：${String(error?.message ?? error).slice(0, 200)}`, {
+      throw new ApiError(`连不上上游：${String(error?.message ?? error).slice(0, 200)}`, {
         status: 503,
         code: CODES.upstreamUnavailable,
       })

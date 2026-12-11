@@ -65,6 +65,9 @@ export function errorResponse(status, code, message, headers = {}) {
     error: {
       message: String(message ?? ""),
       type: errorTypeOf(status, code),
+      // OpenAI 错误形状带 param（空请求参数指针）：直连 /v1 的严格客户端按字段集解析，
+      // 缺 param 会在部分 SDK 里走「未知形状」分支（第八轮 parity 补齐）。
+      param: null,
       code,
       status,
     },
@@ -120,6 +123,7 @@ export function errorFrame(error) {
       // 与非流式 errorResponse 用同一套 type 映射：早先硬编码 "upstream_error"，
       // 于是流式 429/401 在网关侧看不出是限流还是登录失效，只能按通用上游错误重试。
       type: errorTypeOf(status, code),
+      param: null,
       code,
       status,
     },
@@ -245,9 +249,10 @@ function challengeMessage(body, model) {
     .filter(Boolean)
     .join(" ")
   if (body.type === "ERR_CHALLENGE") {
-    return `Duck.ai 要求重解一次人机挑战（${detail}）${model ? `（模型：${model}）` : ""}。插件已自动换了新挑战，连续出现说明出口 IP 被临时标记：换一条代理线路后重试一次。`
+    // 宿主会在 provider 错误前再拼一层 "Duck.ai: " 前缀，插件文案自己不能再带（第八轮修复）。
+    return `要求重解一次人机挑战（${detail}）${model ? `（模型：${model}）` : ""}。插件已自动换了新挑战，连续出现说明出口 IP 被临时标记：换一条代理线路后重试一次。`
   }
-  return `Duck.ai 拒绝了这次请求（${detail || "HTTP 418"}）${model ? `（模型：${model}）` : ""}。这是出口网络的风控判定，不是额度、也不是模型不存在：换一条干净的代理线路，或等几分钟再试。`
+  return `拒绝了这次请求（${detail || "HTTP 418"}）${model ? `（模型：${model}）` : ""}。这是出口网络的风控判定，不是额度、也不是模型不存在：换一条干净的代理线路，或等几分钟再试。`
 }
 
 export function classifyUpstream(status, text, { model = "" } = {}) {
@@ -257,6 +262,10 @@ export function classifyUpstream(status, text, { model = "" } = {}) {
   if (type) parts.push(type)
   if (body.overrideCode) parts.push(`overrideCode=${body.overrideCode}`)
   if (body.message) parts.push(body.message)
+  // detail 兜底就是 `HTTP ${status}`：模板里再写一遍状态就成了「上游返回 HTTP 404：HTTP 404」
+  // （实测 404 空体回包），宿主网关还要再追加一次 (HTTP 404, code) 尾巴 —— 状态出现三遍。
+  // body 没给出任何可读信息时只说一遍。
+  const bare = parts.length === 0
   const detail = parts.join(" ") || `HTTP ${status}`
 
   if (status === 418) {
@@ -288,13 +297,13 @@ export function classifyUpstream(status, text, { model = "" } = {}) {
     }
   }
   if (type.startsWith("ERR_MODEL")) {
-    return { status: 404, code: CODES.modelNotFound, message: `Duck.ai 不提供这个模型：${detail}` }
+    return { status: 404, code: CODES.modelNotFound, message: `不提供这个模型：${detail}` }
   }
   if (type === "ERR_COUNTRY_NOT_SUPPORTED") {
     return {
       status: 403,
       code: CODES.countryNotSupported,
-      message: `Duck.ai 不向当前出口地区提供服务：${detail}。换一条能访问 duck.ai 的线路。`,
+      message: `不向当前出口地区提供服务：${detail}。换一条能访问 duck.ai 的线路。`,
     }
   }
   if (REFUSAL_TYPES.has(type)) {
@@ -344,10 +353,10 @@ export function classifyUpstream(status, text, { model = "" } = {}) {
     }
   }
   if (status === 400 || status === 413) {
-    return { status: 400, code: CODES.invalidRequest, message: `上游返回 HTTP ${status}：${detail}` }
+    return { status: 400, code: CODES.invalidRequest, message: bare ? `上游返回 HTTP ${status}` : `上游返回 HTTP ${status}：${detail}` }
   }
   if (status === 404) {
-    return { status: 404, code: CODES.modelNotFound, message: `上游返回 HTTP 404：${detail}` }
+    return { status: 404, code: CODES.modelNotFound, message: bare ? "上游返回 HTTP 404" : `上游返回 HTTP 404：${detail}` }
   }
   if (status === 429) {
     return {
@@ -362,10 +371,10 @@ export function classifyUpstream(status, text, { model = "" } = {}) {
       status: 503,
       code: CODES.upstreamUnavailable,
       retryHint: "upstream",
-      message: `Duck.ai 上游暂时不可用（HTTP ${status}）：${detail}`,
+      message: bare ? `上游暂时不可用（HTTP ${status}）` : `上游暂时不可用（HTTP ${status}）：${detail}`,
     }
   }
-  return { status: 502, code: CODES.upstreamError, message: `Duck.ai 上游返回无法归类的结果（HTTP ${status}）：${detail}` }
+  return { status: 502, code: CODES.upstreamError, message: bare ? `上游返回无法归类的结果（HTTP ${status}）` : `上游返回无法归类的结果（HTTP ${status}）：${detail}` }
 }
 
 export function apiErrorFromUpstream(status, text, options) {
