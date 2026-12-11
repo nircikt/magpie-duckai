@@ -385,6 +385,20 @@ export function readFrame(raw) {
     if (name === "generate-image") return { kind: "image", payload: body }
     return { kind: "ui", name, payload: body }
   }
+  if (role === "reasoning") {
+    // 上游思考轨（第十九轮实测）：role:"reasoning" 的 text-delta 帧把推理摘要增量放在
+    // body.text（low 档实测 87 帧聚合成完整推理）；末尾 state:"done" 帧另带 summaryText
+    // （完整摘要，实测有时为空）与 encryptedText（加密推理，不可读）。早先 readFrame 只认
+    // role ""/assistant 里的 reasoning/reasoning_content 字段，role:"reasoning" 整类落到
+    // ignored → 思考模型的推理轨被静默丢弃（实测 reasoning_effort:low 仍 reasoning_len=0）。
+    // 增量帧给 kind:"reasoning"；done 帧的完整摘要标 final:true，让非流式优先用完整摘要、
+    // 流式跳过它（增量已实时下发，再发完整摘要会重复计数）。
+    const delta = typeof body.text === "string" ? body.text : ""
+    if (delta) return { kind: "reasoning", reasoning: delta, limitReached: false }
+    const summary = typeof body.summaryText === "string" ? body.summaryText : ""
+    if (summary) return { kind: "reasoning", reasoning: summary, final: true, limitReached: false }
+    return { kind: "ignored" }
+  }
   if (role === "" || role === "assistant") {
     const reasoning =
       typeof body.reasoning === "string"
@@ -566,7 +580,7 @@ export function streamToOpenAI({ source, model, promptChars = 0, includeUsage = 
             if (read.kind === "error") throw errorFromFrame(read.payload)
             if (read.kind === "ui" && read.name) uiNames.add(read.name)
             if (read.limitReached) limitReached = true
-            if (read.kind === "reasoning") sendReasoning(read.reasoning)
+            if (read.kind === "reasoning" && !read.final) sendReasoning(read.reasoning)
             if (read.kind === "text") {
               if (read.reasoning) sendReasoning(read.reasoning)
               sendText(read.text)
@@ -651,7 +665,11 @@ export async function collectFrames(source, { signal, onCancel, idleMs } = {}) {
       if (read.kind === "error") throw errorFromFrame(read.payload)
       if (read.kind === "ui" && read.name) uiNames.add(read.name)
       if (read.limitReached) limitReached = true
-      if (read.kind === "reasoning") reasoning += read.reasoning
+      if (read.kind === "reasoning") {
+        // final:true 是 done 帧的完整摘要：优先用它（替换增量累积），避免与 text-delta 重复计数。
+        if (read.final) reasoning = read.reasoning
+        else reasoning += read.reasoning
+      }
       if (read.kind === "text") {
         if (read.reasoning) reasoning += read.reasoning
         chunks.push(read.text)

@@ -39,7 +39,10 @@ export function readImageRequest(body) {
   }
 
   const model = typeof body?.model === "string" && body.model.trim() ? body.model.trim() : IMAGE_MODEL_ID
-  return { prompt, model: model.replace(/^duckai\//, ""), size }
+  // 与对话路径 definitionFor 同一套前缀归一化（大小写不敏感、duckai/duck.ai/duckduckgo 都剥）：
+  // 早先只剥小写 /^duckai\//，客户端写 "DUCKAI/gpt-image-2-5" 会残留前缀 → relayImage 404，
+  // 而同一客户端写 "DUCKAI/gpt-6-luna" 走对话却正常（第十九轮实测不一致）。
+  return { prompt, model: model.replace(/^(?:duckai|duck\.ai|duckduckgo)\//i, ""), size }
 }
 
 // 生图 prompt 与对话同一套输入预算：上游对生图输入同样有 ~20000 字符的单条上限

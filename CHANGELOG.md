@@ -1,3 +1,16 @@
+# 1.1.19
+
+**第十九轮自检**（249 → 261 个离线单测，契约体检 71 项保持全绿）。这一轮盯思考轨与参数边界，抓出一个影响所有思考模型的功能缺陷和一个前缀归一化不一致。
+
+- **P1：思考轨被静默丢弃，`reasoning_effort` 形同虚设**（`src/relay.mjs`，实测）：上游思考模型把推理放在 `role:"reasoning"` 的帧里——`state:"text-delta"` 帧的 `body.text` 是增量摘要（low 档实测 87 帧聚合成完整推理），末尾 `state:"done"` 帧另带 `summaryText`（完整摘要，有时为空）与 `encryptedText`（加密推理，不可读）。早先 `readFrame` 只认 `role:""`/`"assistant"` 帧里的 `reasoning`/`reasoning_content` 字段，`role:"reasoning"` 整类落到 `kind:"ignored"` → 推理轨被完全丢弃。
+  - 修前实测（仓库代码直连上游，gpt-6-luna `reasoning_effort:low`）：非流式 `reasoning_len=0`、流式无 `reasoning_content` 帧；抓原始 SSE 见 85+ 帧 `role:"reasoning"`（`text` 携带推理、`summaryText`/`encryptedText` 在 done 帧），`readFrame` 全判 ignored。正文路径正常（`content="9.9"`），唯独思考轨丢失。
+  - 修复：`readFrame` 新增 `role:"reasoning"` 分支——增量帧（`body.text` 非空）给 `kind:"reasoning"`；done 帧的 `summaryText` 标 `final:true`。`collectFrames` 遇 `final` 用完整摘要**替换**增量累积（避免与 text-delta 重复计数），无 final 时增量拼接；`streamToOpenAI` 实时下发增量、**跳过** final 完整摘要（增量已下发，再发会重复）。`encryptedText` 不可读，忽略。
+  - 修后实测：非流式 low → `reasoning_len=451`（头「**Calculating probability of drawing red marbles**」）、`content="3/10"` 正确；流式 low → 增量聚合 `len=404`；纯思考无正文也不算空回答。
+- **P3：生图 `model` 前缀归一化与对话不一致，大写前缀 404**（`src/images.mjs`，实测）：`readImageRequest` 早先只剥小写 `/^duckai\//`，客户端写 `DUCKAI/gpt-image-2-5` 残留前缀 → `relayImage` 404；而同一客户端写 `DUCKAI/gpt-6-luna` 走对话却正常（`definitionFor` 大小写不敏感剥 `duckai/duck.ai/duckduckgo`）。
+  - 修前实测：`model:"DUCKAI/gpt-image-2-5"` → `404 model_not_found`。
+  - 修复：改用与 `definitionFor` 同源的 `/^(?:duckai|duck\.ai|duckduckgo)\//i`。
+  - 修后实测：`DUCKAI/gpt-image-2-5` → `200`（b64len=43752）；`duck.ai/`、`duckduckgo/`、小写 `duckai/`、无前缀均正常。
+
 # 1.1.18
 
 **第十八轮自检**（236 → 249 个离线单测，契约体检 71 项保持全绿）。这一轮拿非常规问句与路由边界逐条探，抓出一个确定性复现的归因缺陷和一个 OpenAI 兼容缺口。
