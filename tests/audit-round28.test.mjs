@@ -21,6 +21,35 @@ import { clearedVars, hermeticEnv, PROXY_VARS, ROOT } from "../scripts/test.mjs"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
+// 跑子进程必须带预算：node:test 默认无超时，子进程若永不退出（僵住、等 stdin、留着活跃句柄），
+// await 就永不 settle，套件与 CI 一起挂死，只剩「job 超时」这种无从定位的信号。
+// 收尾三件套：定时器到点 SIGKILL、stdout/stderr 全收（失败时才有证据）、cleanup 关定时器。
+function runBounded(command, args, { env = process.env, timeoutMs = 60_000, cwd = ROOT } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] })
+    let out = ""
+    let err = ""
+    let settled = false
+    let timer
+    const finish = (payload) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({ ...payload, out, err })
+    }
+    child.stdout.on("data", (chunk) => (out += chunk))
+    child.stderr.on("data", (chunk) => (err += chunk))
+    child.on("error", (error) => finish({ code: null, timedOut: false, error }))
+    child.on("exit", (code) => finish({ code, timedOut: false }))
+    timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL")
+      } catch {}
+      finish({ code: null, timedOut: true })
+    }, timeoutMs)
+  })
+}
+
 test("hermeticEnv 清掉全部出口变量，但不动其它环境（PATH/TEMP 原样保留）", () => {
   const base = {
     PATH: "C:\\Windows",
@@ -94,26 +123,25 @@ test("端到端：宿主带死代理 + 假解释器时，隔离入口下 upstrea
     http_proxy: "http://127.0.0.1:9",
     DUCKAI_PYTHON: "C:/definitely-missing/python.exe",
   }
-  const run = spawn(process.execPath, [path.join(ROOT, "scripts", "test.mjs"), path.join(HERE, "upstream.test.mjs")], {
-    cwd: ROOT,
+  return runBounded(process.execPath, [path.join(ROOT, "scripts", "test.mjs"), path.join(HERE, "upstream.test.mjs")], {
     env: hostile,
-    encoding: "utf8",
+    timeoutMs: 180_000,
+  }).then(({ code, timedOut, out, err }) => {
+    assert.equal(timedOut, false, "隔离入口必须自己结束；超时被击杀说明子进程挂着没退")
+    assert.equal(code, 0, `隔离入口应当 0 退出，实际 ${code}\n${err}\n${out.slice(-800)}`)
+    assert.match(err, /已隔离宿主出口环境/, "应当明确提示清掉了哪些出口变量（排查时才知道环境被改过）")
+    assert.equal(/✖/.test(out), false, `不应出现失败用例：\n${out.slice(-800)}`)
   })
-  let out = ""
-  let err = ""
-  run.stdout.on("data", (chunk) => (out += chunk))
-  run.stderr.on("data", (chunk) => (err += chunk))
-  return new Promise((resolve, reject) => {
-    run.on("error", reject)
-    run.on("exit", (code) => {
-      try {
-        assert.equal(code, 0, `隔离入口应当 0 退出，实际 ${code}\n${err}\n${out.slice(-800)}`)
-        assert.match(err, /已隔离宿主出口环境/, "应当明确提示清掉了哪些出口变量（排查时才知道环境被改过）")
-        assert.equal(/✖/.test(out), false, `不应出现失败用例：\n${out.slice(-800)}`)
-        resolve()
-      } catch (error) {
-        reject(error)
-      }
-    })
-  })
+})
+
+// 这一条是自审产物：上面那条用例最初直接 await child 的 exit，没有超时——子进程一旦永不退出
+// （node:test 默认没有超时），整个套件和 CI 就一起挂死，只留下「job 超时」这种无从下手的信号。
+// 用「故意永不退出的子进程」证明守卫真的会击杀，而不是写在注释里。
+test("超时守卫：卡死的子进程会被 SIGKILL 并如实回报，不让套件挂死", async () => {
+  const started = Date.now()
+  const result = await runBounded(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { timeoutMs: 500 })
+  const elapsed = Date.now() - started
+  assert.equal(result.timedOut, true, "永不退出的子进程必须被判超时")
+  assert.equal(result.code, null, "被击杀的进程没有退出码")
+  assert.ok(elapsed < 8000, `应在超时后立刻返回，实际 ${elapsed}ms`)
 })
