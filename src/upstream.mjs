@@ -13,6 +13,7 @@ import {
   UA,
 } from "./context.mjs"
 import { ApiError, CODES, apiErrorFromUpstream, classifyUpstream, parseUpstreamBody } from "./errors.mjs"
+import { decodeJwtPayload } from "./auth.mjs"
 import { cffiFetch, effectiveProxy } from "./cffi-transport.mjs"
 
 let challengePromise = null
@@ -589,6 +590,29 @@ export async function refreshSubscriptionToken(refreshCookie, { fetchImpl = fetc
   if (access.split(".").length !== 3) {
     throw new ApiError("刷新响应里的 access_token 不是完整 JWT，已拒绝落库（保留现有登录）", { status: 502, code: CODES.upstreamError })
   }
-  const expiresIn = Number(json?.expires_in) || 14_400
-  return { access, expires: Date.now() + expiresIn * 1000 }
+  const expires = expiresAtForRefresh(json, access)
+  return { access, expires }
+}
+
+/**
+ * 刷新响应的过期时刻（毫秒）。
+ * 旧写法 `Number(json?.expires_in) || 14_400`：负数给出已经过期的时刻 →
+ * 每次请求都判「需要刷新」→ 刷新风暴并可能被上游按异常流量风控；超大值
+ * （`1e12`、`"99999999999"`）把过期推到几十年后 → 永不刷新，最后硬 401。
+ * 现在：优先信 JWT 自己的 exp，其次读 expires_in，并钳在 [60s, 7d]。
+ */
+export function expiresAtForRefresh(json, access) {
+  const now = Date.now()
+  const MIN_MS = 60_000
+  const MAX_MS = 7 * 24 * 3600_000
+  const DEFAULT_MS = 14_400_000
+  const clamp = (ms) => Math.min(now + MAX_MS, Math.max(now + MIN_MS, ms))
+
+  const jwtExp = Number(decodeJwtPayload(access)?.exp) * 1000
+  if (Number.isFinite(jwtExp) && jwtExp > now) return clamp(jwtExp)
+
+  const raw = json?.expires_in
+  const seconds = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN
+  if (Number.isFinite(seconds) && seconds > 0) return clamp(now + seconds * 1000)
+  return clamp(now + DEFAULT_MS)
 }

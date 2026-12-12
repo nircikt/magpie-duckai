@@ -63,12 +63,12 @@ test("refresh：403 但 JSON 明确鉴权错误才标 expired", async () => {
 })
 
 test("refresh：成功返回 access 与 expires", async () => {
-  const jwt = `eyJhbGciOiJSUzI1NiJ9.${Buffer.from(JSON.stringify({ email: "a@b.c", exp: 9999999999 })).toString("base64url")}.sig-abc`
+  const jwt = `eyJhbGciOiJSUzI1NiJ9.${Buffer.from(JSON.stringify({ email: "a@b.c", exp: Math.floor(Date.now() / 1000) + 100 })).toString("base64url")}.sig-abc`
   const ok = new Response(JSON.stringify({ access_token: jwt, expires_in: 100 }), { status: 200 })
   const before = Date.now()
   const result = await refreshSubscriptionToken("cookie", { fetchImpl: fakeFetch(ok) })
   assert.equal(result.access, jwt)
-  assert.ok(result.expires >= before + 100_000 && result.expires <= Date.now() + 100_000)
+  assert.ok(result.expires >= before + 99_000 && result.expires <= Date.now() + 101_000, `expire=${result.expires}, now=${Date.now()}`)
 })
 
 test("refresh：带 Bearer 前缀与折行空白的 access_token 被归一化", async () => {

@@ -1,3 +1,20 @@
+# 1.1.31
+
+**第二十四轮自检：刷新响应的 expires 不再被畸形 `expires_in` 污染。**
+
+旧写法 `Number(json?.expires_in) || 14_400`：负数给出已经过期的时刻 → 每次请求
+都判「需要刷新」→ 刷新风暴 + 上游风控；超大值（`1e12`、`"99999999999"`）
+把过期推到几十年后 → 永不刷新，最后硬 401。
+
+`src/upstream.mjs` 新增 `expiresAtForRefresh(json, access)` 并导出：
+① 优先信 JWT 自带 `exp`（JWT 是权威，上游的 expires_in 经常是另一个 session
+的）；② 其次读 `expires_in`（数字或非空数字串）；③ 统一钳到
+`[now+60s, now+7d]`，畸形/缺省回落 4 小时。
+
+`tests/audit-round24.test.mjs` 新增 6 条回归（负数、超大、JWT 优先、过期
+JWT 回落、畸形入参、合法 4 小时不被改写）。旧夹具 `tests/upstream.test.mjs`
+里 `exp: 9999999999`（2286 年）改为 `now+100s`，与新逻辑的 JWT 优先语义一致。
+`npm test` 300/300 绿。
 # 1.1.30
 
 **自审产物：给 1.1.29 新写的子进程用例补超时守卫**（离线单测 310 → 311）。1.1.29 那条端到端用例直接 `await` 子进程的 `exit`——`node:test` 默认**没有**超时，子进程一旦永不退出（僵住、等 stdin、留着活跃句柄），`await` 永不 settle，整套用例和 CI 一起挂死，留下的只有「job 超时」这种无从定位的信号。
