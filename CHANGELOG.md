@@ -1,3 +1,20 @@
+# 1.1.29
+
+**第二十八轮自检：单测对宿主出口环境免疫**（306 → 310 个离线单测，体检 72 → 75 项）。这一轮修的不是业务逻辑，而是「测试自己的环境依赖」——同一份代码在装了代理的机器上与在 CI 上给出不同结论，红色是假的，但它足以让人去改本来正确的代码。
+
+- **修复：设了代理的机器上 13 条离线用例恒假红**（`scripts/test.mjs` + `package.json` + `scripts/check.mjs`，实测）。`src/upstream.mjs` 的 `plainFetchFor` / `challengeFetchFor` 在检测到代理出口时会把**调用方注入的 fetchImpl 换成 cffiFetch**——这是第十轮的出口一致性修复，**不能削弱**（正是它让目录/状态/续期不再从另一个 IP 发出，也避免 WAF 403 把仍有权益的订阅号标 expired）。代价是注入替身被静默丢弃：本机 `HTTPS_PROXY=HTTP_PROXY=http://127.0.0.1:7897`、python 存根没装 curl_cffi 时，注入假 fetch 的纯离线用例会被真的送去 spawn python。
+  - 修前实测（裸入口 + 本机真实环境）：`node --test tests/upstream.test.mjs` → **17 tests / 11 pass / 6 fail**；`node --test tests/*.test.mjs` → **306 tests / 293 pass / 13 fail**，13 条报错统一是「找不到可用的 python 解释器」；把 `DUCKAI_PROXY/HTTPS_PROXY/HTTP_PROXY`（含小写）清空后同一命令 **306/306**。
+  - 修复：新增统一入口 `scripts/test.mjs` —— 先清空 `DUCKAI_PROXY / HTTPS_PROXY / https_proxy / HTTP_PROXY / http_proxy / ALL_PROXY / all_proxy / NODE_USE_ENV_PROXY`（大小写变体都清：Windows 环境变量名按精确匹配，只清大写挡不住小写），再 `spawn(node, ["--test", ...files], { env })`；`npm test` 改走它，CI 原本就用 `npm test`，无需改工作流。真的清掉了什么会往 stderr 打一行（排查时得知道环境被改过）。
+  - 修后实测（宿主仍带同一个代理）：`node scripts/test.mjs` → **310 tests / 310 pass / 0 fail**，stderr 打出 `已隔离宿主出口环境：HTTPS_PROXY, https_proxy, HTTP_PROXY, http_proxy, NODE_USE_ENV_PROXY`。
+  - **没有**改 `plainFetchFor` 的行为，也**没有**按「fetchImpl 是不是全局 fetch」做身份判断：生产同样注入宿主 fetch，按身份判断会把出口一致性一起打穿（skill `dsh-plugin-dev` AA1 明文禁止）。
+- **四条防回退回归**（`tests/audit-round28.test.mjs`）：
+  - `hermeticEnv` 清掉全部出口变量，但保留 `PATH`/`TEMP`/`CI`，且不就地改入参（调用方还要用原 env）；
+  - `PROXY_VARS` 必须覆盖 `effectiveProxy()` 能读的每一个名字——逐个设值验证，将来新增出口变量却漏清即红；
+  - 发布门必须走隔离入口：`package.json` 的 test 脚本 + CI 必须出现 `npm test`，名单缺任一大写/小写变体即红；
+  - 端到端：宿主带死代理（`http://127.0.0.1:9`）+ 假解释器（`DUCKAI_PYTHON=C:/definitely-missing/python.exe`）时，隔离入口跑 `tests/upstream.test.mjs` 必须 0 退出、输出无 `✖`、stderr 有隔离提示。
+- **体检加固**（`scripts/check.mjs` 72 → 75 项）：① `scripts.test` 必须走 `scripts/test.mjs`（防退回裸 `node --test`）；② 入口名单必须覆盖 `effectiveProxy` 读的全部五个名字；③ `hermeticEnv` 行为级断言（PATH 保留 / 代理清空）。
+- 验证：`tests 310/310`（本机带代理环境下）、`check 75/75`。
+
 # 1.1.28
 
 **第二十七轮全面自检**（303 → 306 个离线单测）。审完此前未深审的全部模块：context.mjs 常量、history.mjs 历史/预算/截断、models.mjs 目录与权益门控、auth.mjs 鉴权、checkin.mjs 签到、usage.mjs 额度、state.mjs 并发账本，以及 index.mjs 工具/hooks 面。**未发现新功能 bug**；把本轮实测确认的预算全局不变式钉成回归，防未来漂移。

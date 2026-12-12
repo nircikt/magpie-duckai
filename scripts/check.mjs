@@ -59,6 +59,26 @@ check(
 )
 check("files 覆盖运行期所需", ["index.mjs", "src/", "bin/", "README.md"].every((f) => (pkg.files ?? []).includes(f)), (pkg.files ?? []).join(","))
 check("scripts.test / scripts.check 都在", Boolean(pkg.scripts?.test) && Boolean(pkg.scripts?.check), `${pkg.scripts?.test} | ${pkg.scripts?.check}`)
+// 单测必须对宿主出口环境免疫（第二十八轮实测）：设了 HTTPS_PROXY 的机器上，注入 fetchImpl 的
+// 纯离线用例会被 plainFetchFor 换成 cffi 传输 → 306 tests / 13 fail，报错「找不到可用的 python
+// 解释器」（清掉代理变量后 306/306）。统一入口 scripts/test.mjs 先清出口变量再跑 node --test，
+// 下面两项防止回退：npm test 走隔离入口；名单覆盖 effectiveProxy 读的全部名字。
+const testRunnerSrc = read("scripts/test.mjs")
+check("scripts.test 走 hermetic 入口（不继承宿主代理）", /scripts\/test\.mjs/.test(String(pkg.scripts?.test ?? "")), pkg.scripts?.test)
+check(
+  "单测入口覆盖 effectiveProxy 读的全部出口变量",
+  ["DUCKAI_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"].every((name) => testRunnerSrc.includes(name)),
+  "DUCKAI_PROXY / HTTPS_PROXY / https_proxy / HTTP_PROXY / http_proxy",
+)
+const hermetic = await import("../scripts/test.mjs")
+check(
+  "hermeticEnv 实际清空出口变量且保留 PATH",
+  (() => {
+    const env = hermetic.hermeticEnv({ PATH: "keep", HTTPS_PROXY: "http://x", http_proxy: "http://y" })
+    return env.PATH === "keep" && env.HTTPS_PROXY === undefined && env.http_proxy === undefined
+  })(),
+  "PATH 保留 / 代理清空",
+)
 check("repository 指向 nircikt/magpie-duckai", /github\.com\/nircikt\/magpie-duckai/.test(String(pkg.repository?.url ?? "")), pkg.repository?.url)
 check("magpie.name 存在", Boolean(pkg.magpie?.name), pkg.magpie?.name)
 check("magpie.summary 中英都有", Boolean(pkg.magpie?.summary?.zh) && Boolean(pkg.magpie?.summary?.en))
