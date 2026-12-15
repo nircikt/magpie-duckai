@@ -68,8 +68,8 @@ function definitionOf(id) {
   )
 }
 
-// 统一模型形状：config 静态用 modalities/tool_call，provider.models 用 capabilities/toolcall，
-// 两处都写全（五类布尔显式），避免「只写 {text:true} 回退 models.dev 投票」的静默失效。
+// 统一模型形状：config 静态用 modalities/tool_call，provider.models 用 capabilities/toolcall。
+// toolcall=true 表示插件能把受限 JSON 动作转换为宿主工具调用；本机工具仍由宿主执行。
 // 看图/PDF：上游模型虽支持上传，但本通道未实现转发（inline base64 实测被上游 400 拒），
 // 因此诚实声明 input.image/pdf=false、attachment=false，不虚假宣称能力。
 export function magpieModel(def) {
@@ -89,14 +89,15 @@ export function magpieModel(def) {
     status: "active",
     limit: { context: CONTEXT_TOKENS, output: OUTPUT_TOKENS },
     reasoning,
-    tool_call: false,
-    toolcall: false,
+    // 生图模型不是对话模型，不参与工具桥；对话模型由插件把 JSON 动作转成宿主工具调用。
+    tool_call: !isImage,
+    toolcall: !isImage,
     attachment: false,
     modalities: {
       input: Object.keys(input).filter((k) => input[k]),
       output: Object.keys(output).filter((k) => output[k]),
     },
-    capabilities: { reasoning, toolcall: false, attachment: false, input, output },
+    capabilities: { reasoning, toolcall: !isImage, attachment: false, input, output },
     ...(Object.keys(variants).length > 0 ? { variants } : {}),
     // 契约里 free 是布尔判据：修前只有免费模型带 `free: true, rate: 0`，付费档（tier: plus / pro）
     // 一个键都不带 → 宿主拿到的 `model.free` 是 undefined 而不是 false，「是否免费」的分支全走默认路。
