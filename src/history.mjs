@@ -60,11 +60,15 @@ export function toParts(messages) {
     if (calls.length > 0) {
       const notes = calls.map(
         (call) =>
-          `[调用工具 ${call?.function?.name ?? call?.name ?? "tool"}：${String(call?.function?.arguments ?? "").slice(0, 300)}]`,
+          `[调用工具 ${call?.function?.name ?? call?.name ?? "tool"}：${String(call?.function?.arguments ?? call?.arguments ?? "").slice(0, 300)}]`,
       )
       text = [text, ...notes].filter(Boolean).join("\n")
     }
-    if (originalRole === "tool" || originalRole === "function") text = `${TOOL_RESULT_PREFIX}\n${text}`
+    if (originalRole === "tool" || originalRole === "function") {
+      const toolName = String(message?.name ?? "").trim()
+      const label = toolName ? `${TOOL_RESULT_PREFIX} ${toolName}` : TOOL_RESULT_PREFIX
+      text = `${label}\n${text}`
+    }
     if (!text.trim()) continue
     parts.push({ role: normalizeRole(message?.role), text })
   }
