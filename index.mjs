@@ -33,6 +33,7 @@ import { imageHistoryOf, imageResponseBody, readImageRequest } from "./src/image
 import { accountLabelOf, accessOf, normalizeToken, subscriptionMeta, subscriptionValid, statusOfAuth } from "./src/auth.mjs"
 import { openChatStream, readStatus, refreshSubscriptionToken } from "./src/upstream.mjs"
 import { collectFrames, collectImages, completionOf, sseResponse, streamToOpenAI } from "./src/relay.mjs"
+import { normalizeClientTools, parseToolCall, toolCallJsonResponse, toolCallSseResponse, toolInstruction } from "./src/toolbridge.mjs"
 import { checkinOf } from "./src/checkin.mjs"
 import { usageOf } from "./src/usage.mjs"
 
@@ -228,7 +229,14 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
     if (!hasContent) {
       return errorResponse(400, CODES.invalidRequest, "messages 里没有可发送的内容（全是空文本或只有 system）")
     }
-    const { history, characters } = buildHistory(messages)
+    const clientTools = normalizeClientTools(body?.tools)
+    const bridgeNote = toolInstruction(clientTools)
+    // 工具规则走 system 轮次（buildHistory 会为它单独预留预算），**不能**追加成最后一条
+    // user：预算裁剪保留最新消息，工具清单一大就会把用户当前请求整条挤掉，模型于是
+    // 答非所问（这正是「读不懂上下文」的形态之一）。
+    // 规则放 system 段末尾（近因位置，模型对末尾指令最敏感），不改变消息的真实先后顺序。
+    const requestMessages = bridgeNote ? [...messages, { role: "system", content: bridgeNote }] : messages
+    const { history, characters } = buildHistory(requestMessages)
     if (history.length === 0) {
       return errorResponse(400, CODES.invalidRequest, "messages 里没有可发送的内容（全是空文本）")
     }
@@ -288,7 +296,7 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
     }
 
     const modelLabel = String(rawModel ?? definition.id)
-    if (wantsStream) {
+    if (wantsStream && clientTools.length === 0) {
       return sseResponse(
         streamToOpenAI({
           source: (async function* () {
@@ -342,6 +350,27 @@ export const DuckAiPlugin = async (input = {}, options = {}) => {
           CODES.upstreamError,
           "上游返回了空回答：常见于出口 IP 被风控（418/ERR_BN_LIMIT）或当日额度用尽。换一条代理线路，或稍后重试。",
         )
+      }
+      const action = clientTools.length ? parseToolCall(collected.content, clientTools) : null
+      if (action) {
+        const responseArgs = { model: modelLabel, action, usage: completionOf({
+          id: `chatcmpl-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
+          model: modelLabel,
+          created: Math.floor(Date.now() / 1000),
+          content: collected.content,
+          reasoning: collected.reasoning,
+          promptChars: characters,
+          finishReason: "tool_calls",
+        }).usage }
+        return wantsStream ? toolCallSseResponse(responseArgs) : toolCallJsonResponse(responseArgs)
+      }
+      if (wantsStream) {
+        const source = (async function* () {
+          if (collected.reasoning) yield JSON.stringify({ role: "reasoning", text: collected.reasoning })
+          if (collected.content) yield JSON.stringify({ role: "assistant", content: collected.content })
+          yield "[DONE]"
+        })()
+        return sseResponse(streamToOpenAI({ source, model: modelLabel, promptChars: characters, includeUsage }))
       }
       return new Response(
         JSON.stringify(
