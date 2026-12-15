@@ -3,7 +3,7 @@
   "name": "Duck.ai",
   "providers": ["duckai"],
   "summary": {
-    "en": "Duck.ai provider for magpie: anonymous and subscription sign-in, six free models plus Plus/Pro models, streaming chat, web search, image generation, usage windows and a daily check-in.",
-    "zh": "Duck.ai 的 magpie 供应商：匿名免登录与订阅 Token 双通道，6 个免费模型与 Plus/Pro 付费模型，流式对话、联网搜索、生图、额度窗口与每日签到。"
+    "en": "Duck.ai provider for magpie with conversation history and a constrained text-to-tool bridge that returns host tool calls for the local agent to execute, plus anonymous and subscription access, streaming chat, web search, image generation, usage and check-in.",
+    "zh": "Duck.ai 的 magpie 供应商：匿名免登录与订阅 Token 双通道，保留对话上下文，并可将模型的 JSON 动作安全转换为宿主工具调用，由本机代理执行；也支持流式对话、联网搜索、生图、额度窗口和每日签到。"
   }
 }
