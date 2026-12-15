@@ -35,14 +35,16 @@ test("静态表给出匿名模型 + 生图模型", () => {
   assert.ok(table["gpt-image-2-5"])
   assert.equal(table["gpt-image-2-5"].capabilities.output.image, true)
   assert.equal(table["gpt-image-2-5"].capabilities.output.text, false)
+  assert.equal(table["gpt-image-2-5"].toolcall, false, "生图模型不参与工具桥")
+  assert.equal(table["gpt-image-2-5"].tool_call, false)
 })
 
 test("模型声明五模态布尔与能力（不静默失效）", () => {
   const model = staticTable()["gpt-6-luna"]
   assert.deepEqual(model.capabilities.input, { text: true, image: false, audio: false, video: false, pdf: false })
   assert.equal(model.capabilities.output.text, true)
-  assert.equal(model.toolcall, false)
-  assert.equal(model.tool_call, false)
+  assert.equal(model.toolcall, true)
+  assert.equal(model.tool_call, true)
   assert.equal(model.attachment, false)
   assert.deepEqual(model.modalities.input, ["text"])
   assert.ok(model.api.id === "gpt-6-luna")
@@ -271,23 +273,23 @@ test("P1-8 端到端：pro JWT 账号经 statusOfAuth 就能选到新付费模�
   resetCatalogue()
 })
 
-// ===== 声明层核对：config 静态表用 tool_call、provider.models 用 toolcall，两处都必须显式 false =====
-test("声明层：live 目录构造出的模型也显式 tool_call=false 与 toolcall=false", () => {
+// ===== 声明层核对：宿主工具通过插件的文本动作桥执行 =====
+test("声明层：live 目录构造出的模型显式支持桥接工具调用", () => {
   resetCatalogue()
   adoptCatalogue({
     models: [{ id: "gpt-6-luna", name: "GPT-6 Luna", accessTier: ["free"], supportedReasoningEffort: ["none"], supportsImageUpload: false, supportedTools: [] }],
   })
   const live = modelTable({ paidIds: [] })["gpt-6-luna"]
-  assert.equal(live.tool_call, false, "config 静态表字段 tool_call 必须显式 false（缺字段宿主会回退 models.dev 投票）")
-  assert.equal(live.toolcall, false, "provider.models 字段 toolcall 必须显式 false")
-  assert.equal(live.capabilities.toolcall, false)
+  assert.equal(live.tool_call, true, "config 静态表字段 tool_call 必须声明桥接能力")
+  assert.equal(live.toolcall, true, "provider.models 字段 toolcall 必须声明桥接能力")
+  assert.equal(live.capabilities.toolcall, true)
   assert.equal(live.attachment, false)
   assert.deepEqual(live.capabilities.input, { text: true, image: false, audio: false, video: false, pdf: false })
 
   // index.mjs 的 config() 用的就是 staticTable()，同样两个字段都要在
   const cfg = staticTable()["gpt-6-luna"]
-  assert.equal(cfg.tool_call, false)
-  assert.equal(cfg.toolcall, false)
+  assert.equal(cfg.tool_call, true)
+  assert.equal(cfg.toolcall, true)
   assert.equal(Object.keys(cfg).includes("tool_call"), true)
   resetCatalogue()
 })
