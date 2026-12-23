@@ -41,7 +41,11 @@ export const CATALOGUE_FAILURE_TTL_MS = 30_000
 // 这是「单条消息」上限；上游接受多条独立 user 消息（实测多条 user→200 且答案正确），
 // 因此总上下文预算按多条累加，不再压平成单条。
 export const MAX_MESSAGE_CHARS = 19_000
-export const CONTEXT_BUDGET_CHARS = 60_000
+// 全局会话字符上限：上游实测 [WARN_CONVERSATION_LIMIT:N] 按百分比报占用——
+// 60,019→75%、70,019→87%、80,019→100%（200），90,019→ERR_CONVERSATION_LIMIT。
+// 故 80,000 字符 = 100% 实测硬顶（≈20,000 token）；旧值 60,000 只用到 75% 窗口，
+// 让宿主过早压缩并静默丢弃最早轮次。再往上即触发上游会话超限，不得盲目调高。
+export const CONTEXT_BUDGET_CHARS = 80_000
 // 消息条数上限：上游只实测过 13 条（CHANGELOG 1.1.3：30037 字符 / 13 条 → 200）。
 // mergeAdjacent 改成不合并之后条数只受字符预算约束，实测 30000 条短消息 → 7501 条 /
 // body 483KB（duck.ai 把每条消息各自当一轮，条数极可能触发 400/超时/上下文重建失败）。

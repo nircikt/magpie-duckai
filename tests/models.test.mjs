@@ -53,11 +53,11 @@ test("模型声明五模态布尔与能力（不静默失效）", () => {
   // assert.ok(model.limit.context >= 20000)，把 CHARS_PER_TOKEN=3 这个印象值锁死了：
   // 第四轮网关实测 19008 字符 → prompt_tokens=4750（4.002 字符/token），第五轮四个独立数据点
   // 全部对齐 ceil(chars/4)（59→15、314→79、255→64、19000→4750），而 src/relay.mjs 的
-  // estimateUsage 一直用 ÷4。改成 4 之后正确的值（15000）会让旧断言变红 —— 假绿的方向反了。
+  // estimateUsage 一直用 ÷4。改成 4 后随 CONTEXT_BUDGET_CHARS=80000 得 20000（上游 100% 硬顶）。
   assert.equal(CHARS_PER_TOKEN, 4, "字符/token 比是实测值，改动前请先复测网关 prompt_tokens")
   assert.equal(model.limit.context, CONTEXT_TOKENS)
   assert.equal(model.limit.context, Math.floor(CONTEXT_BUDGET_CHARS / CHARS_PER_TOKEN))
-  assert.equal(model.limit.context, 15000)
+  assert.equal(model.limit.context, 20000)
   assert.equal(model.limit.output, OUTPUT_TOKENS)
 })
 

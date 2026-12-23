@@ -216,8 +216,8 @@ const { UA, IMPERSONATE, ICON } = ctx
 check("UA 与 impersonate 大版本一致", /Chrome\/(\d+)\./.exec(UA)?.[1] === IMPERSONATE.replace("chrome", ""), `${/Chrome\/(\d+)\./.exec(UA)?.[1]} vs ${IMPERSONATE}`)
 check("context.ICON 与 package.json 的 icon 同源", ICON === String(pkg.magpie?.icon ?? ""), ICON === String(pkg.magpie?.icon ?? "") ? "一致" : "两处图标漂移了")
 check("CHARS_PER_TOKEN 是实测值 4", ctx.CHARS_PER_TOKEN === 4, String(ctx.CHARS_PER_TOKEN))
-check("CONTEXT_TOKENS 由实测推出（15000）", ctx.CONTEXT_TOKENS === 15000, String(ctx.CONTEXT_TOKENS))
-check("单条上限 19000 / 总预算 60000 / 条数上限 128", ctx.MAX_MESSAGE_CHARS === 19000 && ctx.CONTEXT_BUDGET_CHARS === 60000 && ctx.MAX_MESSAGES === 128, `${ctx.MAX_MESSAGE_CHARS}/${ctx.CONTEXT_BUDGET_CHARS}/${ctx.MAX_MESSAGES}`)
+check("CONTEXT_TOKENS 由实测推出（20000 = 上游 100% 硬顶）", ctx.CONTEXT_TOKENS === 20000, String(ctx.CONTEXT_TOKENS))
+check("单条上限 19000 / 总预算 80000 / 条数上限 128", ctx.MAX_MESSAGE_CHARS === 19000 && ctx.CONTEXT_BUDGET_CHARS === 80000 && ctx.MAX_MESSAGES === 128, `${ctx.MAX_MESSAGE_CHARS}/${ctx.CONTEXT_BUDGET_CHARS}/${ctx.MAX_MESSAGES}`)
 check("KEEPALIVE_FRAME 覆盖全部 6 个控制标记", ["PING", "DONE", "LIMIT_CONVERSATION", "CHAT_TITLE", "FIXED_COST_WINDOW_USAGE", "SUMMARY_REFRESH_HINT"].every((m) => new RegExp(`KEEPALIVE_FRAME[\\s\\S]{0,220}${m}`).test(relaySrc)))
 const keepalive = /KEEPALIVE_FRAME\s*=\s*(\/[\s\S]*?\/[a-z]*)/.exec(relaySrc)?.[1] ?? ""
 check(

@@ -1,3 +1,18 @@
+# 1.1.33
+
+**把会话上下文预算提到上游实测硬顶：60,000 → 80,000 字符（15,000 → 20,000 token）。**
+
+- 实测：`gpt-6-luna` 直连 `/duckchat/v1/chat`，多条独立 user（单条 ≤19,000 字符），
+  60,019 / 70,019 / 80,019 字符均 200，响应尾分别 `[WARN_CONVERSATION_LIMIT:75/87/100]`；
+  90,019 字符 → `ERR_CONVERSATION_LIMIT`。故 80,000 字符（4 字符/token = 20,000 token）
+  是上游会话窗口的真实上限，旧值只用到 75%，且宿主按 15K 装填导致过早压缩、插件静默裁旧。
+- 修复：`src/context.mjs` 的 `CONTEXT_BUDGET_CHARS` 60,000→80,000，`CONTEXT_TOKENS`
+  随之变为 20,000；同步更新 `tests/models.test.mjs`、`scripts/check.mjs` 的契约断言，
+  新增 `tests/audit-round29.test.mjs` 钉住 80K 预算与上游上限边界。
+- 验收：生产 Magpie 网关 72,019 字符真调 → 200、`usage.prompt_tokens=18005`、
+  SSE `delta.content="OK"`、`finish_reason=stop`。`npm test` 308/308、
+  `npm run check` 75/75 全绿。
+
 # 1.1.32
 
 **全面自检修复：补全对话上下文，并把本机工具能力桥接到 Magpie。**
@@ -698,4 +713,3 @@ UA 是应用层自述、`impersonate` 是传输层指纹，两者大版本对不
 - 卡片操作：打开 Duck.ai / 订阅与活动 / 刷新模型目录。
 - 修复 502：x-vqd 滚动挑战求解 + Chrome TLS/H2 指纹传输（curl_cffi），418 自动换挑战重试。
 - 依赖：jsdom（挑战求解）、python3 + curl_cffi（指纹传输）。
-
